@@ -1,0 +1,19 @@
+package com.milo.motion;
+
+import android.graphics.Canvas;
+
+/** A game screen that is driven by sensor samples. */
+public interface Scene {
+    /** One sensor sample (t = receive time, s). la is already updated for this sample. */
+    void onSample(Packet p, double t, AccelTools.LinearAccel la);
+
+    void update(double now, double dt);
+
+    void draw(Canvas c, double now, Gfx g);
+
+    /** Remote OK button. */
+    void onOk(double now);
+
+    /** Other remote keys (arrows), down and up. Return true if handled. */
+    default boolean onKey(int keyCode, boolean down) { return false; }
+}
