@@ -17,6 +17,14 @@ $ErrorActionPreference = "Stop"
 $cli = "C:\Program Files\arduino-ide\resources\app\lib\backend\resources\arduino-cli.exe"
 $cfg = "$env:USERPROFILE\.arduinoIDE\arduino-cli.yaml"
 $path = Join-Path $PSScriptRoot $Sketch
+if ($Sketch -eq "motion_controller") {
+    # pack web/index.html into web_page.h (the web panel served by the sensor)
+    $repo = Split-Path $PSScriptRoot
+    $py = Join-Path $repo ".venv\Scripts\python.exe"
+    if (-not (Test-Path $py)) { $py = "python" }
+    & $py (Join-Path $repo "tools\make_web_header.py")
+    if ($LASTEXITCODE -ne 0) { throw "make_web_header.py failed" }
+}
 $cliArgs = @("compile", "--fqbn", $Fqbn, "--warnings", "all", $path, "--config-file", $cfg,
           "--build-property", "tools.ctags.pattern=C:\Windows\System32\cmd.exe /c rem")
 if ($Upload) { $cliArgs += @("--upload", "-p", $Port) }

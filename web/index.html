@@ -1,0 +1,1197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Milo Motion</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #09111b; overflow: hidden; }
+  canvas { display: block; position: absolute; left: 0; top: 0; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+ * Milo Motion web panel: the same game list as the Android TV app, for any TV / phone browser.
+ * Served by the sensor itself (http://192.168.4.1 on the "Milo-Motion" Wi-Fi). Live data comes from
+ * /events (Server-Sent Events, 50 Hz), commands go to /cmd?c=...  Remote control: arrows, OK, BACK.
+ * Port of android/src/com/milo/motion/*.java (keep the algorithms in sync).
+ * Written in plain ES2015 (no newer syntax) so older TV browsers can run it.
+ */
+'use strict';
+var W = 1920, H = 1080;
+
+// ---------------------------------------------------------------- helpers
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+function wrap180(a) { var r = (a + 180) % 360; if (r < 0) r += 360; return r - 180; }
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function norm(a) { return Math.sqrt(dot(a, a)); }
+function normalize(a) { var n = norm(a); return n < 1e-9 ? [0, 0, 0] : [a[0] / n, a[1] / n, a[2] / n]; }
+function reject(a, u) { var d = dot(a, u); return [a[0] - d * u[0], a[1] - d * u[1], a[2] - d * u[2]]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function applyDeadzone(v, dz) { return Math.abs(v) <= dz ? 0 : (v < 0 ? -1 : 1) * (Math.abs(v) - dz); }
+function limitSpeed(vx, vy, max) {
+  if (max <= 0) return [0, 0];
+  var m = Math.hypot(vx, vy);
+  if (m > max) { var k = max / m; return [vx * k, vy * k]; }
+  return [vx, vy];
+}
+var DIRS = ['RIGHT', 'DOWN-RIGHT', 'DOWN', 'DOWN-LEFT', 'LEFT', 'UP-LEFT', 'UP', 'UP-RIGHT'];
+function directionName(x, y) {
+  if (Math.hypot(x, y) < 0.05) return 'STOP';
+  var i = Math.round(Math.atan2(y, x) * 180 / Math.PI / 45);
+  return DIRS[((i % 8) + 8) % 8];
+}
+function upFromAngles(rollDeg, pitchDeg) {
+  var r = rollDeg * Math.PI / 180, p = pitchDeg * Math.PI / 180;
+  return [-Math.sin(p), Math.sin(r) * Math.cos(p), Math.cos(r) * Math.cos(p)];
+}
+function angleBetween(a, b) { return Math.acos(clamp(dot(normalize(a), normalize(b)), -1, 1)) * 180 / Math.PI; }
+function pad(s, w) { s = String(s); while (s.length < w) s = ' ' + s; return s; }
+function padR(s, w) { s = String(s); while (s.length < w) s += ' '; return s; }
+/** like printf %+W.Df / %W.Df */
+function f(v, d, w, plus) {
+  var s = (+v).toFixed(d);
+  if (plus && v >= 0) s = '+' + s;
+  return pad(s, w || 0);
+}
+function now() { return performance.now() / 1000; }
+function rgba(r, g, b, a) { return 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 255).toFixed(3) + ')'; }
+function rgb(r, g, b) { return 'rgb(' + r + ',' + g + ',' + b + ')'; }
+
+// ---------------------------------------------------------------- saved settings (localStorage)
+var Prefs = {
+  d: {},
+  load: function () { try { this.d = JSON.parse(localStorage.getItem('milo') || '{}') || {}; } catch (e) { this.d = {}; } },
+  has: function (k) { return Object.prototype.hasOwnProperty.call(this.d, k); },
+  get: function (k, def) { return this.has(k) ? this.d[k] : def; },
+  put: function (obj) {
+    for (var k in obj) this.d[k] = obj[k];
+    try { localStorage.setItem('milo', JSON.stringify(this.d)); } catch (e) { /* private mode: settings live until reload */ }
+  }
+};
+Prefs.load();
+
+// ---------------------------------------------------------------- tilt processor (MotionProcessor.java)
+class MotionProcessor {
+  constructor() {
+    this.deadzoneDeg = 4; this.fullTiltDeg = 30; this.sensitivity = 1; this.maxSpeed = 600; this.filterTau = 0.05;
+    this.maxAngleDeg = 60; this.invertX = false; this.invertY = false; this.staleTimeout = 0.5;
+    this.calibSeconds = 0.5; this.calibMaxSpread = 3;
+    this.centerRoll = 0; this.centerPitch = 0; this.calibrated = false; this.fRoll = null; this.fPitch = null;
+    this.rawRoll = 0; this.rawPitch = 0; this.lastT = null; this.calibBuf = null; this.calibUntil = 0;
+    this.lastCalibration = null; this.calibTime = 0; this.vx = 0; this.vy = 0; this.offX = 0; this.offY = 0;
+  }
+  update(roll, pitch, t) {
+    if (!isFinite(roll) || !isFinite(pitch)) return;
+    roll = wrap180(roll); pitch = clamp(pitch, -90, 90);
+    this.rawRoll = roll; this.rawPitch = pitch;
+    if (this.fRoll === null || this.lastT === null) { this.fRoll = roll; this.fPitch = pitch; }
+    else {
+      var dt = Math.max(0, t - this.lastT), a = this.filterTau <= 0 ? 1 : dt / (this.filterTau + dt);
+      this.fRoll = wrap180(this.fRoll + a * wrap180(roll - this.fRoll));
+      this.fPitch = this.fPitch + a * (pitch - this.fPitch);
+    }
+    this.lastT = t;
+    if (this.calibBuf) { this.calibBuf.push([roll, pitch]); if (t >= this.calibUntil) this.finishCalibration(); }
+  }
+  startCalibration(t) { this.calibBuf = []; this.calibUntil = t + this.calibSeconds; }
+  isCalibrating() { return this.calibBuf !== null; }
+  finishCalibration() {
+    var buf = this.calibBuf; this.calibBuf = null;
+    if (!buf || !buf.length) return;
+    var s = 0, c = 0, sp = 0, i;
+    for (i = 0; i < buf.length; i++) { s += Math.sin(buf[i][0] * Math.PI / 180); c += Math.cos(buf[i][0] * Math.PI / 180); sp += buf[i][1]; }
+    var cr = Math.atan2(s, c) * 180 / Math.PI, cp = sp / buf.length, spread = 0;
+    for (i = 0; i < buf.length; i++) spread = Math.max(spread, Math.abs(wrap180(buf[i][0] - cr)), Math.abs(buf[i][1] - cp));
+    this.setCenter(cr, cp);
+    this.lastCalibration = [cr, cp, spread, spread <= this.calibMaxSpread ? 1 : 0];
+    this.calibTime = this.lastT === null ? 0 : this.lastT;
+  }
+  setCenter(r, p) { this.centerRoll = wrap180(r); this.centerPitch = p; this.calibrated = true; this.fRoll = this.rawRoll; this.fPitch = this.rawPitch; }
+  compute(t) {
+    if (this.lastT === null || t - this.lastT > this.staleTimeout || this.isCalibrating() || this.fRoll === null) { this.vx = this.vy = 0; return [0, 0]; }
+    var dx = clamp(wrap180(this.fRoll - this.centerRoll), -this.maxAngleDeg, this.maxAngleDeg);
+    var dy = clamp(this.fPitch - this.centerPitch, -this.maxAngleDeg, this.maxAngleDeg);
+    this.offX = dx; this.offY = dy;
+    var full = Math.max(this.fullTiltDeg / Math.max(this.sensitivity, 0.05), this.deadzoneDeg + 1);
+    var span = Math.max(full - this.deadzoneDeg, 1e-6);
+    var x = applyDeadzone(dx, this.deadzoneDeg) / span, y = applyDeadzone(dy, this.deadzoneDeg) / span, m = Math.hypot(x, y);
+    if (m > 1) { x /= m; y /= m; }
+    if (this.invertX) x = -x;
+    if (this.invertY) y = -y;
+    this.vx = x; this.vy = y;
+    return limitSpeed(x * this.maxSpeed, y * this.maxSpeed, this.maxSpeed);
+  }
+  direction() { return directionName(this.vx, this.vy); }
+  filterDelayMs() { return this.filterTau * 1000; }
+}
+
+// ---------------------------------------------------------------- air mouse (AirMouse.java)
+class AirMouse {
+  constructor() {
+    this.gainPxPerDeg = 40; this.sensitivity = 1; this.deadzoneDps = 3; this.maxSpeed = 3000;
+    this.invertX = false; this.invertY = false; this.staleTimeout = 0.5;
+    this.signX = -1;        // fixed by physics: turning right = negative rotation about "up"
+    this.axisU = null;      // learned up/down axis (sensor frame)
+    this.bias = [0, 0, 0]; this.restSum = [0, 0, 0]; this.restN = 0; this.restStart = -1; this.biasKnown = false;
+    this.up = [0, 0, 1]; this.vx = 0; this.vy = 0; this.rateX = 0; this.rateY = 0; this.lastT = -1;
+    this.lastW = [0, 0, 0]; this.lastUp = [0, 0, 1]; this.lastDt = 0.02;
+  }
+  isSetUp() { return this.axisU !== null; }
+  update(gx, gy, gz, roll, pitch, t) {
+    var dt = this.lastT < 0 ? 0.02 : clamp(t - this.lastT, 0, 0.1);
+    this.lastT = t;
+    var w = [gx - this.bias[0], gy - this.bias[1], gz - this.bias[2]];
+    var u = upFromAngles(roll, pitch), a = dt / (0.15 + dt);
+    for (var i = 0; i < 3; i++) this.up[i] += a * (u[i] - this.up[i]);
+    var upN = normalize(this.up);
+    this.trackBias(gx, gy, gz, t);
+    this.lastW = w; this.lastUp = upN; this.lastDt = dt;
+    var rx = this.signX * dot(w, upN), ry = 0;
+    if (this.axisU) ry = -dot(w, normalize(reject(this.axisU, upN)));
+    rx = applyDeadzone(rx, this.deadzoneDps); ry = applyDeadzone(ry, this.deadzoneDps);
+    if (this.invertX) rx = -rx;
+    if (this.invertY) ry = -ry;
+    this.rateX = rx; this.rateY = ry;
+    var k = this.gainPxPerDeg * this.sensitivity, v = limitSpeed(rx * k, ry * k, this.maxSpeed);
+    this.vx = v[0]; this.vy = v[1];
+    return v;
+  }
+  trackBias(gx, gy, gz, t) {
+    if (this.restStart >= 0 && this.restN > 0) {
+      var mx = this.restSum[0] / this.restN, my = this.restSum[1] / this.restN, mz = this.restSum[2] / this.restN;
+      if (Math.max(Math.abs(gx - mx), Math.abs(gy - my), Math.abs(gz - mz)) > 2.5) this.restStart = -1;
+    }
+    if (this.restStart < 0) { this.restStart = t; this.restN = 0; this.restSum = [0, 0, 0]; }
+    this.restSum[0] += gx; this.restSum[1] += gy; this.restSum[2] += gz; this.restN++;
+    if (t - this.restStart >= 0.6 && this.restN >= 20) {
+      var m = [this.restSum[0] / this.restN, this.restSum[1] / this.restN, this.restSum[2] / this.restN];
+      var away = Math.hypot(m[0] - this.bias[0], m[1] - this.bias[1], m[2] - this.bias[2]);
+      if (!this.biasKnown || away < 20) {
+        var k = this.biasKnown ? 0.5 : 1;
+        for (var i = 0; i < 3; i++) this.bias[i] += k * (m[i] - this.bias[i]);
+        this.biasKnown = true;
+      }
+      this.restStart = t; this.restN = 0; this.restSum = [0, 0, 0];
+    }
+  }
+  compute(t) {
+    if (this.lastT < 0 || t - this.lastT > this.staleTimeout) { this.vx = this.vy = 0; return [0, 0]; }
+    return [this.vx, this.vy];
+  }
+  direction() { return directionName(this.vx / 600, this.vy / 600); }
+}
+
+/** Air-mouse setup: wave UP and DOWN a few times (AirMouse.Setup). */
+class AirSetup {
+  constructor() {
+    this.done = false; this.error = null; this.resultAxisU = null; this.quality = 0; this.log = null;
+    this.reset();
+  }
+  reset() { this.scatter = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; this.total = 0; this.moves = []; this.firstDir = null; this.firstAcc = [0, 0, 0]; }
+  progress() { return Math.min(1, this.total / 90); }
+  feed(w, upN, dt) {
+    if (this.done) return false;
+    var yaw = dot(w, upN), h = [w[0] - yaw * upN[0], w[1] - yaw * upN[1], w[2] - yaw * upN[2]], hMag = norm(h), i, j;
+    if (this.firstDir === null) {
+      var moving = hMag > 20 && hMag > Math.abs(yaw), fa = norm(this.firstAcc);
+      if (moving && !(fa > 3 && dot(h, this.firstAcc) < 0)) for (i = 0; i < 3; i++) this.firstAcc[i] += h[i] * dt;
+      else if (fa >= 5) this.firstDir = normalize(this.firstAcc);
+      else if (!moving) this.firstAcc = [0, 0, 0];
+    }
+    if (hMag < 20 || hMag < 1.5 * Math.abs(yaw)) return false;
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) this.scatter[i][j] += h[i] * h[j] / hMag * dt;
+    this.total += hMag * dt;
+    this.moves.push([h[0] * dt, h[1] * dt, h[2] * dt]);
+    if (this.total < 90 || this.firstDir === null) return false;
+    var S = this.scatter, e = [S[0][0] + 1e-3, S[1][1] + 2e-3, S[2][2] + 3e-3], mul = function (v) { return [dot(S[0], v), dot(S[1], v), dot(S[2], v)]; };
+    for (i = 0; i < 60; i++) e = normalize(mul(e));
+    var tr = S[0][0] + S[1][1] + S[2][2];
+    this.quality = tr > 0 ? dot(e, mul(e)) / tr : 0;
+    if (this.quality < 0.75) {
+      this.log = 'not straight (line ' + this.quality.toFixed(2) + ') -> restart';
+      this.error = 'Only UP and DOWN please (keep it straight)';
+      this.reset();
+      return false;
+    }
+    var pos = 0, neg = 0;
+    for (i = 0; i < this.moves.length; i++) { var d = dot(this.moves[i], e); if (d > 0) pos += d; else neg -= d; }
+    var balance = Math.min(pos, neg) / Math.max(1e-9, pos + neg);
+    if (balance < 0.25) {                    // even waving ~0.5, hard up + soft down ~0.3, one-way handling < 0.2
+      if (this.total < 200) return false;   // e.g. "up, down, up" so far: keep collecting, the next "down" balances it
+      this.log = 'one-way motion (balance ' + balance.toFixed(2) + ') -> restart';
+      this.error = 'Move UP and back DOWN, a few times';
+      this.reset();
+      return false;
+    }
+    if (dot(e, this.firstDir) < 0) e = [-e[0], -e[1], -e[2]];
+    this.resultAxisU = e; this.error = null; this.done = true;
+    this.log = 'done: line ' + this.quality.toFixed(2) + ' balance ' + balance.toFixed(2);
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------- accel tools (AccelTools.java)
+class LinearAccel {
+  constructor() { this.gRest = 1; this.lx = 0; this.ly = 0; this.lz = 0; this.vertical = 0; this.horizontal = 0; this.total = 0; this.stillSum = 0; this.stillStart = -1; this.stillN = 0; }
+  update(ax, ay, az, roll, pitch, gyroMag, t) {
+    var up = upFromAngles(roll, pitch), mag = Math.sqrt(ax * ax + ay * ay + az * az);
+    if (gyroMag < 3 && Math.abs(mag - this.gRest) < 0.08) {
+      if (this.stillStart < 0) { this.stillStart = t; this.stillSum = 0; this.stillN = 0; }
+      this.stillSum += mag; this.stillN++;
+      if (t - this.stillStart > 0.5 && this.stillN >= 15) { this.gRest += 0.5 * (this.stillSum / this.stillN - this.gRest); this.stillStart = -1; }
+    } else this.stillStart = -1;
+    this.lx = ax - up[0] * this.gRest; this.ly = ay - up[1] * this.gRest; this.lz = az - up[2] * this.gRest;
+    this.vertical = this.lx * up[0] + this.ly * up[1] + this.lz * up[2];
+    var hx = this.lx - this.vertical * up[0], hy = this.ly - this.vertical * up[1], hz = this.lz - this.vertical * up[2];
+    this.horizontal = Math.sqrt(hx * hx + hy * hy + hz * hz);
+    this.total = Math.sqrt(this.lx * this.lx + this.ly * this.ly + this.lz * this.lz);
+  }
+}
+class JumpDetector {
+  constructor() { this.threshold = 0.7; this.refractory = 0.45; this.armed = false; this.peak = 0; this.lastFire = -10; this.startT = 0; }
+  feed(v, t) {
+    if (t - this.lastFire < this.refractory) return 0;
+    if (!this.armed) { if (v > this.threshold) { this.armed = true; this.peak = v; this.startT = t; } return 0; }
+    if (v > this.peak) this.peak = v;
+    if (v < this.threshold * 0.5 || t - this.startT > 0.12) { this.armed = false; this.lastFire = t; return this.peak; }
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------- steering wheel (SteeringWheel.java)
+class SteeringWheel {
+  constructor() { this.u0 = null; this.f0 = null; this.fullLockDeg = 60; this.deadzoneDeg = 3; this.inverted = false; }
+  setRightHold(upTurned) {
+    if (!this.u0 || angleBetween(upTurned, this.u0) < 15) return false;
+    this.f0 = normalize(cross(normalize(upTurned), this.u0));
+    return true;
+  }
+  isSetUp() { return !!(this.u0 && this.f0); }
+  setStraight(up) { this.u0 = normalize(up); }
+  angleDeg(up) {
+    if (!this.isSetUp()) return 0;
+    var r0 = normalize(cross(this.f0, this.u0)), u0p = normalize(reject(this.u0, this.f0));
+    var a = Math.atan2(-dot(up, r0), dot(up, u0p)) * 180 / Math.PI;
+    return this.inverted ? -a : a;
+  }
+  steer(a) { return clamp(applyDeadzone(a, this.deadzoneDeg) / (this.fullLockDeg - this.deadzoneDeg), -1, 1); }
+}
+
+// ---------------------------------------------------------------- Milo Stars world (World.java)
+var CAT_R = 38, STAR_R = 34, HUD_TOP = 110;
+class World {
+  constructor() { this.x = W / 2; this.y = H / 2; this.score = 0; this.starX = W * 0.2; this.starY = H * 0.3; }
+  step(vx, vy, dt) {
+    dt = clamp(dt, 0, 0.1);
+    this.x = clamp(this.x + vx * dt, CAT_R, W - CAT_R);
+    this.y = clamp(this.y + vy * dt, HUD_TOP, H - CAT_R);
+    if (Math.hypot(this.x - this.starX, this.y - this.starY) < CAT_R + STAR_R - 10) { this.score++; this.newStar(); return true; }
+    return false;
+  }
+  newStar() {
+    for (var i = 0; i < 200; i++) {
+      var sx = 80 + Math.random() * (W - 160), sy = HUD_TOP + 40 + Math.random() * (H - HUD_TOP - 120);
+      if (Math.hypot(sx - this.x, sy - this.y) > 260) { this.starX = sx; this.starY = sy; return; }
+    }
+    this.starX = W - this.x; this.starY = H - this.y;
+  }
+}
+
+// ---------------------------------------------------------------- drawing (Gfx.java)
+var C = {
+  WHITE: rgb(233, 240, 253), YELLOW: rgb(244, 201, 93), GREEN: rgb(95, 211, 141), BLUE: rgb(110, 170, 255),
+  RED: rgb(255, 123, 114), MUTED: rgb(150, 175, 200), PANEL: rgba(11, 21, 32, 170)
+};
+var FONT_BOLD = '"Roboto","Segoe UI",Arial,sans-serif', FONT_MONO = '"Roboto Mono","DejaVu Sans Mono",Consolas,monospace',
+    FONT_FA = 'Tahoma,"Noto Sans Arabic","Segoe UI",Arial,sans-serif';
+var canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+var G = {
+  text: function (s, x, y, size, color, align, bold) {
+    ctx.font = (bold ? 'bold ' : '') + size + 'px ' + (bold ? FONT_BOLD : FONT_MONO);
+    ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.fillText(s, x, y);
+  },
+  textFa: function (s, x, y, size, color, align) {
+    ctx.font = size + 'px ' + FONT_FA; ctx.fillStyle = color; ctx.textAlign = align || 'center'; ctx.fillText(s, x, y);
+  },
+  rrect: function (l, t, r, b, rad) {
+    rad = Math.max(0, Math.min(rad, (r - l) / 2, (b - t) / 2));
+    ctx.beginPath(); ctx.moveTo(l + rad, t); ctx.arcTo(r, t, r, b, rad); ctx.arcTo(r, b, l, b, rad);
+    ctx.arcTo(l, b, l, t, rad); ctx.arcTo(l, t, r, t, rad); ctx.closePath();
+  },
+  panel: function (l, t, r, b, color, rad) { if (r <= l || b <= t) return; G.rrect(l, t, r, b, rad); ctx.fillStyle = color; ctx.fill(); },
+  frame: function (l, t, r, b, color, rad, w) { G.rrect(l, t, r, b, rad); ctx.strokeStyle = color; ctx.lineWidth = w; ctx.stroke(); },
+  rect: function (l, t, r, b, color) { ctx.fillStyle = color; ctx.fillRect(l, t, r - l, b - t); },
+  circle: function (x, y, r, color) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill(); },
+  ring: function (x, y, r, color, w) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.strokeStyle = color; ctx.lineWidth = w; ctx.stroke(); },
+  line: function (x1, y1, x2, y2, color, w, cap) {
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.strokeStyle = color; ctx.lineWidth = w; ctx.lineCap = cap || 'butt'; ctx.stroke();
+  },
+  /** arc like Android drawArc: degrees, clockwise from 3 o'clock */
+  arc: function (cx, cy, r, startDeg, sweepDeg, color, w, cap) {
+    ctx.beginPath(); ctx.arc(cx, cy, r, startDeg * Math.PI / 180, (startDeg + sweepDeg) * Math.PI / 180);
+    ctx.strokeStyle = color; ctx.lineWidth = w; ctx.lineCap = cap || 'butt'; ctx.stroke(); ctx.lineCap = 'butt';
+  },
+  rotateAt: function (deg, x, y) { ctx.translate(x, y); ctx.rotate(deg * Math.PI / 180); ctx.translate(-x, -y); },
+  centerBar: function (label, v, range, unit, x, y, w, color) {
+    G.panel(x, y, x + w, y + 34, rgba(40, 60, 80, 120), 8);
+    var cx = x + w / 2, len = clamp(v / range, -1, 1) * w / 2;
+    G.panel(Math.min(cx, cx + len), y + 4, Math.max(cx, cx + len), y + 30, color, 6);
+    G.rect(cx - 1, y, cx + 1, y + 34, rgba(255, 255, 255, 160));
+    G.text(label, x - 14, y + 27, 28, C.WHITE, 'right', true);
+    G.text(f(v, 2, 7, true) + ' ' + unit, x + w + 14, y + 27, 26, C.WHITE, 'left', false);
+  },
+  levelBar: function (label, v, max, peak, unit, x, y, w, color) {
+    G.panel(x, y, x + w, y + 34, rgba(40, 60, 80, 120), 8);
+    G.panel(x, y + 4, x + clamp(v / max, 0, 1) * w, y + 30, color, 6);
+    if (peak > 0) { var px = x + Math.min(1, peak / max) * w; G.rect(px - 2, y - 4, px + 2, y + 38, '#fff'); }
+    G.text(label, x - 14, y + 27, 28, C.WHITE, 'right', true);
+    G.text(f(v, 2, 6) + ' ' + unit + (peak > 0 ? '  max ' + peak.toFixed(2) : ''), x + w + 14, y + 27, 26, C.WHITE, 'left', false);
+  },
+  /** Milo's head (k = scale) */
+  cat: function (x, y, k) {
+    var fur = rgb(228, 166, 126), line = rgb(168, 106, 80);
+    for (var side = -1; side <= 1; side += 2) {
+      ctx.beginPath(); ctx.moveTo(x + side * 15 * k, y - 7 * k); ctx.lineTo(x + side * 15 * k, y - 28 * k); ctx.lineTo(x + side * k, y - 15 * k); ctx.closePath();
+      ctx.fillStyle = fur; ctx.fill(); ctx.strokeStyle = line; ctx.lineWidth = 3; ctx.stroke();
+    }
+    ctx.beginPath(); ctx.ellipse(x, y + 1.5 * k, 20 * k, 16.5 * k, 0, 0, Math.PI * 2);
+    ctx.fillStyle = fur; ctx.fill(); ctx.strokeStyle = line; ctx.lineWidth = 4; ctx.stroke();
+    G.circle(x - 7 * k, y - 3 * k, 2.5 * k, rgb(33, 51, 65)); G.circle(x + 7 * k, y - 3 * k, 2.5 * k, rgb(33, 51, 65));
+    ctx.beginPath(); ctx.moveTo(x - 3 * k, y + 3 * k); ctx.lineTo(x + 3 * k, y + 3 * k); ctx.lineTo(x, y + 7 * k); ctx.closePath();
+    ctx.fillStyle = rgb(145, 80, 75); ctx.fill();
+    for (side = -1; side <= 1; side += 2) {
+      G.line(x + side * 6 * k, y + 5 * k, x + side * 22 * k, y + 2 * k, rgb(107, 74, 58), 2);
+      G.line(x + side * 6 * k, y + 7 * k, x + side * 22 * k, y + 9 * k, rgb(107, 74, 58), 2);
+    }
+  }
+};
+
+// ---------------------------------------------------------------- sensor link (Server-Sent Events)
+var ST = { CONNECTING: 'CONNECTING', STREAMING: 'STREAMING', NO_DATA: 'NO DATA', DISCONNECTED: 'SEARCHING' };
+class Link {
+  constructor() {
+    this.base = location.protocol === 'file:' ? 'http://192.168.4.1' : '';   // opened from disk: talk to the sensor
+    this.state = ST.CONNECTING; this.detail = ''; this.queue = []; this.rttMs = -1; this.invalid = 0; this.gaps = 0;
+    this.reconnects = 0; this.lastSeq = -1; this.lastData = -1; this.es = null; this.off = null; this.lastFw = -1; this.pingId = 0;
+    this.everStreamed = false;
+    this.open();
+    var self = this;
+    setInterval(function () { self.ping(); }, 1000);
+  }
+  open() {
+    if (this.es) this.es.close();
+    this.state = ST.CONNECTING;
+    var self = this, es;
+    try { es = new EventSource(this.base + '/events'); } catch (e) { this.state = ST.DISCONNECTED; this.detail = 'This browser has no EventSource'; return; }
+    this.es = es;
+    es.onmessage = function (e) { self.onData(e.data); };
+    es.addEventListener('status', function (e) {
+      var v = String(e.data).split(',');
+      self.detail = v[0] === 'no_sensor' || v[3] === '0' ? 'Sensor chip not found: check the MPU6050 wiring' : '';
+    });
+    es.addEventListener('err', function (e) { self.detail = 'Sensor read errors (' + e.data + ')'; });
+    es.onerror = function () { if (self.state === ST.STREAMING) self.reconnects++; self.state = ST.DISCONNECTED; };
+  }
+  onData(d) {
+    var v = String(d).split(',');
+    if (v.length < 10) { this.invalid++; return; }
+    var n = v.map(Number);
+    for (var i = 0; i < 10; i++) if (!isFinite(n[i])) { this.invalid++; return; }
+    if (n[2] < -180.5 || n[2] > 180.5 || n[3] < -90.5 || n[3] > 90.5) { this.invalid++; return; }
+    var recv = now(), fw = n[1] / 1000;
+    // sensor clock -> page clock: smallest (arrival - sent) is the best offset; reset on reboot
+    if (this.off === null || fw < this.lastFw) this.off = recv - fw;
+    this.off = Math.min(this.off + 0.00002, recv - fw);
+    this.lastFw = fw;
+    var seq = n[0] & 0xffff;
+    if (this.lastSeq >= 0) { var gap = (seq - this.lastSeq - 1 + 65536) % 65536; if (gap > 0 && gap < 1000) this.gaps += gap; }
+    this.lastSeq = seq;
+    var p = { seq: seq, roll: n[2], pitch: n[3], gx: n[4], gy: n[5], gz: n[6], ax: n[7], ay: n[8], az: n[9] };
+    p.gyro = Math.sqrt(p.gx * p.gx + p.gy * p.gy + p.gz * p.gz);
+    p.accel = Math.sqrt(p.ax * p.ax + p.ay * p.ay + p.az * p.az);
+    if (this.queue.length > 200) this.queue.shift();
+    this.queue.push({ p: p, t: fw + this.off });
+    this.lastData = recv;
+    if (this.state !== ST.STREAMING) { this.state = ST.STREAMING; this.everStreamed = true; if (this.detail.indexOf('no data') >= 0) this.detail = ''; }
+  }
+  tick(t) {
+    if (this.state === ST.STREAMING && t - this.lastData > 1.0) { this.state = ST.NO_DATA; this.detail = 'Connected, but no data for 1 s'; }
+  }
+  poll() { return this.queue.shift(); }
+  cmd(c, cb) {
+    var x = new XMLHttpRequest();
+    x.open('GET', this.base + '/cmd?c=' + encodeURIComponent(c) + '&r=' + Math.random(), true);
+    x.timeout = 2000;
+    x.onload = function () { if (cb) cb(x.status === 200, x.responseText); };
+    x.onerror = x.ontimeout = function () { if (cb) cb(false, ''); };
+    x.send();
+  }
+  ping() {
+    if (this.state !== ST.STREAMING && this.state !== ST.NO_DATA) return;
+    var self = this, t0 = now(), id = ++this.pingId;
+    this.cmd('p' + id, function (ok, txt) {
+      if (!ok || txt !== 'pong ' + id) return;
+      var ms = (now() - t0) * 1000;
+      self.rttMs = self.rttMs < 0 ? ms : self.rttMs + 0.3 * (ms - self.rttMs);
+    });
+  }
+  reconnect() { this.reconnects++; this.open(); }
+}
+
+// ---------------------------------------------------------------- keys
+var K = { LEFT: 'L', RIGHT: 'R', UP: 'U', DOWN: 'D', OK: 'OK', BACK: 'BACK', MENU: 'MENU', FULL: 'FULL' };
+function keyOf(e) {
+  var c = e.keyCode, k = e.key;
+  if (c === 37 || k === 'ArrowLeft') return K.LEFT;
+  if (c === 39 || k === 'ArrowRight') return K.RIGHT;
+  if (c === 38 || k === 'ArrowUp') return K.UP;
+  if (c === 40 || k === 'ArrowDown') return K.DOWN;
+  if (c === 13 || c === 32 || k === 'Enter') return K.OK;
+  if (c === 8 || c === 27 || c === 10009 || c === 461 || c === 166 || k === 'Escape' || k === 'GoBack' || k === 'BrowserBack') return K.BACK;
+  if (c === 77 || c === 93 || k === 'ContextMenu') return K.MENU;
+  if (c === 70) return K.FULL;
+  return null;
+}
+</script>
+<script>
+'use strict';
+// ================================================================ scenes
+/** Sensor Lab (LabScene.java) */
+class LabScene {
+  constructor() { this.N = 250; this.gT = new Float32Array(250); this.gL = new Float32Array(250); this.gV = new Float32Array(250); this.head = 0; this.count = 0; this.last = null; this.la = null; this.peakAcc = 0; this.peakLin = 0; this.peakGyro = 0; }
+  onSample(p, t, la) {
+    this.last = p; this.la = la;
+    this.gT[this.head] = p.accel; this.gL[this.head] = la.total; this.gV[this.head] = la.vertical;
+    this.head = (this.head + 1) % this.N; this.count = Math.min(this.count + 1, this.N);
+    this.peakAcc = Math.max(this.peakAcc, p.accel); this.peakLin = Math.max(this.peakLin, la.total); this.peakGyro = Math.max(this.peakGyro, p.gyro);
+  }
+  update() {}
+  onOk() { this.peakAcc = this.peakLin = this.peakGyro = 0; }
+  onKey() { return false; }
+  draw(t) {
+    G.text('SENSOR LAB', W / 2, 160, 54, C.WHITE, 'center', true);
+    G.textFa('آزمایشگاه سنسور  •  OK = reset max', W / 2, 210, 30, C.MUTED);
+    var L = this.last, la = this.la;
+    if (!L) { G.text('Waiting for sensor data...', W / 2, 540, 44, C.YELLOW, 'center', true); return; }
+    var x = 140, y = 280, w = 420;
+    G.text('Accelerometer (g)', x - 40, y - 20, 32, C.YELLOW, 'left', true);
+    G.centerBar('X', L.ax, 4, 'g', x, y, w, C.RED);
+    G.centerBar('Y', L.ay, 4, 'g', x, y + 50, w, C.GREEN);
+    G.centerBar('Z', L.az, 4, 'g', x, y + 100, w, C.BLUE);
+    G.levelBar('|a|', L.accel, 8, this.peakAcc, 'g', x, y + 150, w, C.YELLOW);
+    if (Math.max(Math.abs(L.ax), Math.abs(L.ay), Math.abs(L.az)) > 7.9) G.text('SENSOR LIMIT 8 g', x + w / 2, y + 225, 28, C.RED, 'center', true);
+    y = 560;
+    G.text('Motion only (gravity removed)', x - 40, y - 20, 32, C.YELLOW, 'left', true);
+    G.centerBar('Up', la.vertical, 4, 'g', x, y, w, rgb(120, 200, 255));
+    G.levelBar('Side', la.horizontal, 6, 0, 'g', x, y + 50, w, rgb(200, 150, 255));
+    G.levelBar('Total', la.total, 6, this.peakLin, 'g', x, y + 100, w, C.GREEN);
+    G.text('1 g of this sensor = ' + la.gRest.toFixed(3) + ' (learned at rest)', x - 40, y + 175, 24, C.MUTED, 'left', false);
+    // attitude
+    var cx = 1060, cy = 470, r = 170, off = L.pitch / 90 * r;
+    G.circle(cx, cy, r, rgb(60, 110, 170));
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip();
+    G.rotateAt(-L.roll, cx, cy);
+    G.rect(cx - 2 * r, cy + off, cx + 2 * r, cy + 2 * r + off, rgb(140, 100, 60));
+    G.line(cx - r, cy + off, cx + r, cy + off, '#fff', 4);
+    ctx.restore();
+    G.ring(cx, cy, r, C.WHITE, 5);
+    G.line(cx - 60, cy, cx - 20, cy, C.WHITE, 5); G.line(cx + 20, cy, cx + 60, cy, C.WHITE, 5);
+    G.text('Roll ' + f(L.roll, 1, 6, true) + '°   Pitch ' + f(L.pitch, 1, 5, true) + '°', cx, cy - r - 25, 28, C.WHITE, 'center', false);
+    // gyro
+    x = 1400; y = 280; w = 300;
+    G.text('Gyroscope (°/s)', x - 40, y - 20, 32, C.YELLOW, 'left', true);
+    G.centerBar('X', L.gx, 500, '', x, y, w, C.RED);
+    G.centerBar('Y', L.gy, 500, '', x, y + 50, w, C.GREEN);
+    G.centerBar('Z', L.gz, 500, '', x, y + 100, w, C.BLUE);
+    G.text('|w| ' + f(L.gyro, 0, 5) + ' °/s  max ' + f(this.peakGyro, 0, 4), x - 40, y + 185, 26, C.WHITE, 'left', false);
+    // graph
+    var gl = 900, gr = 1840, gt = 700, gb = 960, zero = gb - (gb - gt) * (2 / 6), perG = (gb - gt) / 6, oneG = zero - perG;
+    G.panel(gl, gt, gr, gb, C.PANEL, 12);
+    G.line(gl, zero, gr, zero, rgba(255, 255, 255, 120), 2);
+    G.line(gl, oneG, gr, oneG, rgba(255, 255, 255, 60), 2);
+    G.text('0', gl - 10, zero + 9, 22, C.MUTED, 'right', false);
+    G.text('1g', gl - 10, oneG + 9, 22, C.MUTED, 'right', false);
+    this.plot(this.gT, C.YELLOW, gl, gr, zero, perG);
+    this.plot(this.gL, C.GREEN, gl, gr, zero, perG);
+    this.plot(this.gV, rgb(120, 200, 255), gl, gr, zero, perG);
+    G.text('|a|', gl + 20, gt + 34, 24, C.YELLOW, 'left', true);
+    G.text('motion', gl + 90, gt + 34, 24, C.GREEN, 'left', true);
+    G.text('up/down', gl + 210, gt + 34, 24, rgb(120, 200, 255), 'left', true);
+    G.text('last 5 s', gr - 20, gt + 34, 22, C.MUTED, 'right', false);
+  }
+  plot(data, color, l, r, zero, perG) {
+    if (this.count < 2) return;
+    var N = this.N, dx = (r - l) / (N - 1), start = (this.head - this.count + N) % N;
+    ctx.beginPath();
+    for (var i = 0; i < this.count; i++) {
+      var v = clamp(data[(start + i) % N], -2, 4), x = l + (N - this.count + i) * dx, y = zero - v * perG;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.stroke();
+  }
+}
+
+/** Power Punch (PunchScene.java) */
+class PunchScene {
+  constructor() { this.state = 0; this.stateT = 0; this.stillSince = -1; this.live = 0; this.best = Prefs.get('punchBest', 0); this.peak = 0; this.saturated = false; this.newBest = false; this.tooEarly = false; }
+  go(s, t) { this.state = s; this.stateT = t; }
+  onSample(p, t, la) {
+    this.live = la.total;
+    var quiet = la.total < 0.15 && p.gyro < 20;
+    switch (this.state) {
+      case 0:
+        if (quiet) { if (this.stillSince < 0) this.stillSince = t; if (t - this.stillSince > 0.6) { this.go(1, t); this.tooEarly = false; } }
+        else this.stillSince = -1;
+        break;
+      case 1:
+        if (la.total > 0.6) { this.tooEarly = true; this.stillSince = -1; this.go(0, t); }
+        else if (t - this.stateT >= 3) { this.peak = 0; this.saturated = false; this.go(2, t); }
+        break;
+      case 2:
+        if (la.total > this.peak) this.peak = la.total;
+        if (Math.max(Math.abs(p.ax), Math.abs(p.ay), Math.abs(p.az)) > 7.9) this.saturated = true;
+        if (t - this.stateT >= 2) {
+          this.newBest = this.peak > this.best;
+          if (this.newBest) { this.best = this.peak; Prefs.put({ punchBest: this.best }); }
+          this.go(3, t);
+        }
+        break;
+      default:
+        if (t - this.stateT >= 4) { this.stillSince = -1; this.go(0, t); }
+    }
+  }
+  update() {}
+  onOk(t) { this.stillSince = -1; this.tooEarly = false; this.go(0, t); }
+  onKey() { return false; }
+  rating(g) { return g < 1.5 ? 'Gentle' : g < 3 ? 'Good!' : g < 5 ? 'Strong!!' : 'MONSTER PUNCH!!!'; }
+  draw(t) {
+    G.text('POWER PUNCH', W / 2, 160, 60, C.WHITE, 'center', true);
+    G.text('Best ' + this.best.toFixed(2) + ' g', W / 2, 215, 34, C.YELLOW, 'center', true);
+    var shown = this.state === 2 ? Math.max(this.live, this.peak) : (this.state === 3 ? this.peak : this.live);
+    this.gauge(W / 2, 950, 330, shown, this.state >= 2 ? this.peak : 0);
+    var big, sub, col = C.WHITE;
+    if (this.state === 0) { big = this.tooEarly ? 'Too early! Hold still' : 'Hold the sensor still'; sub = 'سنسور را ثابت نگه دار'; col = this.tooEarly ? C.RED : C.YELLOW; }
+    else if (this.state === 1) { big = String(3 - Math.floor(t - this.stateT)); sub = 'Get ready...  آماده باش'; col = C.YELLOW; }
+    else if (this.state === 2) { big = 'GO!  PUNCH!'; sub = 'محکم بزن!'; col = C.GREEN; }
+    else {
+      big = this.peak.toFixed(2) + ' g  ' + this.rating(this.peak);
+      sub = this.newBest ? 'رکورد جدید!' : (this.saturated ? 'Sensor limit reached (8 g)' : 'Next round in a moment...');
+      if (this.newBest) G.text('NEW BEST!', W / 2, 470, 44, C.GREEN, 'center', true);
+      col = this.newBest ? C.GREEN : C.YELLOW;
+    }
+    G.text(big, W / 2, 340, this.state === 1 ? 110 : 70, col, 'center', true);
+    G.textFa(sub, W / 2, 400, 40, C.WHITE);
+    G.text('OK = restart round   BACK = game list', W / 2, H - 24, 26, C.MUTED, 'center', false);
+  }
+  gauge(cx, cy, r, value, peak) {
+    var max = 8;
+    G.arc(cx, cy, r, 180, 180, rgba(40, 60, 80, 120), 46, 'round');
+    var fr = clamp(value / max, 0, 1), col = value < 1.5 ? C.BLUE : value < 3 ? C.GREEN : value < 5 ? C.YELLOW : C.RED;
+    if (fr > 0.001) G.arc(cx, cy, r, 180, 180 * fr, col, 46, 'round');
+    for (var i = 0; i <= 8; i++) {
+      var a = Math.PI * (1 - i / max);
+      G.text(String(i), cx + Math.cos(a) * (r - 75), cy - Math.sin(a) * (r - 75) + 10, 26, C.MUTED, 'center', false);
+      G.rect(cx + Math.cos(a) * (r - 40) - 1.5, cy - Math.sin(a) * (r - 40) - 1.5, cx + Math.cos(a) * (r - 40) + 1.5, cy - Math.sin(a) * (r - 40) + 1.5, C.MUTED);
+    }
+    if (peak > 0) {
+      var b = Math.PI * (1 - Math.min(1, peak / max));
+      G.line(cx + Math.cos(b) * (r - 30), cy - Math.sin(b) * (r - 30), cx + Math.cos(b) * (r + 30), cy - Math.sin(b) * (r + 30), '#fff', 8);
+    }
+    G.text(value.toFixed(2) + ' g', cx, cy - 60, 80, C.WHITE, 'center', true);
+  }
+}
+
+/** Milo Jump (JumpScene.java) */
+var GROUND = 860, CAT_X = 380, GRAVITY = 3400;
+class JumpScene {
+  constructor() { this.det = new JumpDetector(); this.rocks = []; this.state = 0; this.stateT = 0; this.catY = GROUND; this.vy = 0; this.speed = 520; this.distance = 0; this.nextRock = 1.5; this.best = Prefs.get('jumpBest', 0); this.lastFlick = 0; this.lastFlickT = -10; this.liveUp = 0; this.jumps = 0; this.newBest = false; }
+  onGround() { return this.catY >= GROUND - 0.5; }
+  jump(strength, t) {
+    this.lastFlick = strength; this.lastFlickT = t;
+    if (this.state === 0 || (this.state === 2 && t - this.stateT > 1.2)) { this.restart(t); this.state = 1; }
+    if (this.state === 1 && this.onGround()) { var k = clamp((strength - 0.7) / 2.3, 0, 1); this.vy = -(1150 + 600 * k); this.jumps++; }
+  }
+  restart(t) { this.rocks = []; this.catY = GROUND; this.vy = 0; this.speed = 520; this.distance = 0; this.nextRock = 1.2; this.jumps = 0; this.newBest = false; this.stateT = t; }
+  onSample(p, t, la) { this.liveUp = la.vertical; var s = this.det.feed(la.vertical, t); if (s > 0) this.jump(s, t); }
+  onOk(t) { this.jump(1.6, t); }
+  onKey() { return false; }
+  update(t, dt) {
+    dt = Math.min(dt, 0.05);
+    if (this.state !== 1) return;
+    this.vy += GRAVITY * dt;
+    this.catY = Math.min(GROUND, this.catY + this.vy * dt);
+    if (this.onGround()) this.vy = 0;
+    this.speed = Math.min(1150, this.speed + 14 * dt);
+    this.distance += this.speed * dt;
+    this.nextRock -= dt;
+    if (this.nextRock <= 0) {
+      this.rocks.push([W + 40, 50 + Math.floor(Math.random() * 50), 60 + Math.floor(Math.random() * 90)]);
+      this.nextRock = (0.9 + Math.random() * 1.3) * 520 / this.speed + 0.35;
+    }
+    for (var i = this.rocks.length - 1; i >= 0; i--) { var r = this.rocks[i]; r[0] -= this.speed * dt; if (r[0] + r[1] < -50) this.rocks.splice(i, 1); }
+    for (i = 0; i < this.rocks.length; i++) {
+      r = this.rocks[i];
+      var cx = CAT_X, cy = this.catY - 34, nx = clamp(cx, r[0], r[0] + r[1]), ny = clamp(cy, GROUND - r[2], GROUND);
+      if (Math.hypot(cx - nx, cy - ny) < 28) {
+        this.state = 2; this.stateT = t;
+        var score = this.distance / 100;
+        if (score > this.best) { this.best = score; this.newBest = true; Prefs.put({ jumpBest: score }); }
+        break;
+      }
+    }
+  }
+  draw(t) {
+    var hillOff = (this.distance * 0.2) % 600, i;
+    for (i = -1; i < 5; i++) G.circle(i * 600 - hillOff + 300, GROUND + 220, 360, rgb(28, 48, 72));
+    G.rect(0, GROUND, W, H, rgb(50, 80, 60));
+    G.rect(0, GROUND, W, GROUND + 10, rgb(90, 140, 90));
+    var dash = this.distance % 120;
+    for (var x = -dash; x < W; x += 120) G.rect(x, GROUND + 40, x + 50, GROUND + 48, rgb(70, 110, 75));
+    for (i = 0; i < this.rocks.length; i++) {
+      var r = this.rocks[i];
+      G.panel(r[0], GROUND - r[2], r[0] + r[1], GROUND + 4, rgb(130, 120, 110), 14);
+      G.panel(r[0] + 8, GROUND - r[2] + 8, r[0] + r[1] * 0.45, GROUND - r[2] + 22, rgb(165, 155, 145), 6);
+    }
+    var bodyY = this.catY - 30, run = this.state === 1 && this.onGround(), sw = run ? Math.sin(t * 22) * 10 : 0;
+    G.line(CAT_X - 14, bodyY + 10, CAT_X - 14 + sw, this.catY - 2, rgb(200, 140, 105), 10, 'round');
+    G.line(CAT_X + 14, bodyY + 10, CAT_X + 14 - sw, this.catY - 2, rgb(200, 140, 105), 10, 'round');
+    G.panel(CAT_X - 36, bodyY - 22, CAT_X + 30, bodyY + 18, rgb(228, 166, 126), 20);
+    G.cat(CAT_X + 22, bodyY - 40, 1.6);
+    G.text('MILO JUMP', 40, 160, 46, C.WHITE, 'left', true);
+    G.text((this.distance / 100).toFixed(0) + ' m', W - 40, 160, 54, C.YELLOW, 'right', true);
+    G.text('best ' + this.best.toFixed(0) + ' m   jumps ' + this.jumps, W - 40, 205, 28, C.MUTED, 'right', false);
+    G.levelBar('Up', Math.max(0, this.liveUp), 3, t - this.lastFlickT < 1 ? this.lastFlick : 0, 'g', 160, 230, 360, this.liveUp > this.det.threshold ? C.GREEN : C.BLUE);
+    if (this.state === 0) {
+      G.text('Flick the sensor UP to jump', W / 2, 440, 64, C.YELLOW, 'center', true);
+      G.textFa('برای پرش، سنسور را سریع به بالا تکان بده', W / 2, 510, 44, C.WHITE);
+    } else if (this.state === 2) {
+      G.text(this.newBest ? 'NEW BEST!' : 'OUCH!', W / 2, 420, 84, this.newBest ? C.GREEN : C.RED, 'center', true);
+      G.text((this.distance / 100).toFixed(0) + ' m', W / 2, 500, 60, C.WHITE, 'center', true);
+      if (t - this.stateT > 1.2) G.text('Flick up to play again', W / 2, 570, 40, C.YELLOW, 'center', true);
+    }
+    G.text('Flick UP = jump   OK = jump   BACK = game list', W / 2, H - 24, 26, C.MUTED, 'center', false);
+  }
+}
+
+/** Milo Racer (CarScene.java) */
+var ROAD_L = 510, ROAD_R = 1410, CAR_W = 110, CAR_H = 190, CAR_Y = 840;
+var TRAFFIC = [rgb(90, 160, 255), rgb(255, 120, 110), rgb(170, 120, 255), rgb(250, 200, 80), rgb(120, 220, 200)];
+var S_STRAIGHT = 0, S_RIGHT = 1, R_READY = 2, R_RUN = 3, R_CRASH = 4;
+class CarScene {
+  constructor() {
+    this.wheel = new SteeringWheel();
+    if (Prefs.has('carU') && Prefs.has('carF')) { this.wheel.u0 = Prefs.get('carU'); this.wheel.f0 = Prefs.get('carF'); }
+    this.wheel.inverted = Prefs.get('carInv', false);
+    this.moved = false; this.turnNow = 0; this.cars = []; this.stars = [];
+    this.state = this.wheel.isSetUp() ? R_READY : S_STRAIGHT; this.stateT = 0; this.lastT = -1;
+    this.up = [0, 0, 1]; this.angle = 0; this.steerV = 0; this.remoteSteer = 0; this.carX = (ROAD_L + ROAD_R) / 2;
+    this.speed = 520; this.distance = 0; this.nextCar = 1; this.nextStar = 2; this.best = Prefs.get('carBest', 0);
+    this.starCount = 0; this.newBest = false; this.setupMsg = null; this.invertedAt = -10; this.steadyRef = null; this.steadySince = 0; this.steadyFor = 0; this.liveGyro = 0;
+  }
+  go(s, t) { this.state = s; this.stateT = t; }
+  saveWheel() { Prefs.put({ carU: this.wheel.u0, carF: this.wheel.f0, carInv: this.wheel.inverted }); }
+  startSetup() { this.moved = false; this.setupMsg = null; this.state = S_STRAIGHT; }
+  restart(t) { this.cars = []; this.stars = []; this.carX = (ROAD_L + ROAD_R) / 2; this.speed = 520; this.distance = 0; this.starCount = 0; this.nextCar = 1; this.nextStar = 2; this.newBest = false; this.go(R_RUN, t); }
+  onSample(p, t) {
+    this.lastT = t;
+    this.up = upFromAngles(p.roll, p.pitch);
+    if (!this.steadyRef || angleBetween(this.up, this.steadyRef) > 3 || p.gyro > 40) { this.steadyRef = this.up.slice(); this.steadySince = t; }
+    this.steadyFor = t - this.steadySince; this.liveGyro = p.gyro;
+    if (this.state === S_STRAIGHT) {
+      if (p.gyro > 20) this.moved = true;
+      if (this.moved && this.steadyFor > 0.7) { this.wheel.setStraight(this.up); this.steadyRef = null; this.setupMsg = null; this.go(S_RIGHT, t); }
+    } else if (this.state === S_RIGHT) {
+      this.turnNow = angleBetween(this.up, this.wheel.u0);
+      if (this.steadyFor > 0.5 && this.turnNow >= 15 && this.wheel.setRightHold(this.up)) { this.wheel.inverted = false; this.saveWheel(); this.setupMsg = null; this.go(R_READY, t); }
+      else this.setupMsg = this.steadyFor > 0.5 && this.turnNow > 5 ? 'Turn a bit more' : null;
+    } else { this.angle = this.wheel.angleDeg(this.up); this.steerV = this.wheel.steer(this.angle); }
+  }
+  onOk(t) {
+    if (this.state === S_STRAIGHT) { this.wheel.setStraight(this.up); this.steadyRef = null; this.setupMsg = null; this.go(S_RIGHT, t); }
+    else if (this.state === S_RIGHT) {
+      if (this.wheel.setRightHold(this.up)) { this.wheel.inverted = false; this.saveWheel(); this.setupMsg = null; this.go(R_READY, t); }
+      else this.setupMsg = 'Turn more first (at least 15°), then OK';
+    } else if (this.state === R_READY) this.restart(t);
+    else if (this.state === R_CRASH) { if (t - this.stateT > 0.8) this.restart(t); }
+    else { this.wheel.setStraight(this.up); this.saveWheel(); }
+  }
+  onKey(k, down) {
+    if (k === K.LEFT) { this.remoteSteer = down ? -1 : 0; return true; }
+    if (k === K.RIGHT) { this.remoteSteer = down ? 1 : 0; return true; }
+    if (k === K.UP && down) { this.startSetup(); return true; }
+    if (k === K.DOWN) { if (down && this.wheel.isSetUp()) { this.wheel.inverted = !this.wheel.inverted; this.saveWheel(); this.invertedAt = this.lastT; } return true; }
+    return false;
+  }
+  score() { return this.distance / 50 + this.starCount * 25; }
+  update(t, dt) {
+    dt = Math.min(dt, 0.05);
+    if (this.state === R_READY && t - this.stateT > 2.5) this.restart(t);
+    if (this.state === R_CRASH && t - this.stateT > 3) this.restart(t);
+    if (this.state !== R_RUN) return;
+    var s = this.remoteSteer !== 0 ? this.remoteSteer : this.steerV, i;
+    this.carX = clamp(this.carX + s * 1000 * dt, ROAD_L + CAR_W / 2 + 10, ROAD_R - CAR_W / 2 - 10);
+    this.speed = Math.min(1350, this.speed + 16 * dt);
+    this.distance += this.speed * dt;
+    this.nextCar -= dt;
+    if (this.nextCar <= 0) {
+      this.cars.push([ROAD_L + 150 + Math.floor(Math.random() * 3) * 300, -CAR_H, Math.floor(Math.random() * TRAFFIC.length), 180 + Math.floor(Math.random() * 160)]);
+      this.nextCar = (0.7 + Math.random() * 0.9) * 600 / this.speed + 0.25;
+    }
+    this.nextStar -= dt;
+    if (this.nextStar <= 0) { this.stars.push([ROAD_L + 80 + Math.random() * (ROAD_R - ROAD_L - 160), -60]); this.nextStar = 1.2 + Math.random() * 1.5; }
+    for (i = this.cars.length - 1; i >= 0; i--) {
+      var c = this.cars[i];
+      c[1] += (this.speed - c[3]) * dt;
+      if (c[1] > H + CAR_H) this.cars.splice(i, 1);
+      else if (Math.abs(c[0] - this.carX) < CAR_W - 18 && Math.abs(c[1] - CAR_Y) < CAR_H - 24) {
+        var sc = this.score();
+        this.newBest = sc > this.best;
+        if (this.newBest) { this.best = sc; Prefs.put({ carBest: sc }); }
+        this.go(R_CRASH, t);
+        return;
+      }
+    }
+    for (i = this.stars.length - 1; i >= 0; i--) {
+      var st = this.stars[i];
+      st[1] += this.speed * dt;
+      if (st[1] > H + 60) this.stars.splice(i, 1);
+      else if (Math.hypot(st[0] - this.carX, st[1] - CAR_Y) < 90) { this.starCount++; this.stars.splice(i, 1); }
+    }
+  }
+  draw(t) {
+    var i, y;
+    G.rect(0, 0, ROAD_L, H, rgb(40, 90, 55)); G.rect(ROAD_R, 0, W, H, rgb(40, 90, 55));
+    var off = this.distance % 260;
+    for (y = -260 + off; y < H; y += 260) { G.circle(ROAD_L - 140, y, 55, rgb(30, 120, 60)); G.circle(ROAD_R + 160, y + 120, 60, rgb(30, 120, 60)); }
+    G.rect(ROAD_L, 0, ROAD_R, H, rgb(55, 58, 66));
+    G.rect(ROAD_L, 0, ROAD_L + 10, H, '#fff'); G.rect(ROAD_R - 10, 0, ROAD_R, H, '#fff');
+    var dash = this.distance % 140;
+    for (var lane = 1; lane < 3; lane++) { var x = ROAD_L + lane * 300; for (y = -140 + dash; y < H; y += 140) G.rect(x - 5, y, x + 5, y + 70, rgb(230, 230, 230)); }
+    for (i = 0; i < this.stars.length; i++) {
+      var st = this.stars[i];
+      G.circle(st[0], st[1], 34, rgb(255, 220, 100));
+      G.text('★', st[0], st[1] + 15, 44, rgb(128, 86, 13), 'center', true);
+    }
+    for (i = 0; i < this.cars.length; i++) this.car(this.cars[i][0], this.cars[i][1], TRAFFIC[this.cars[i][2]], 0, false);
+    var s = this.remoteSteer !== 0 ? this.remoteSteer : this.steerV;
+    this.car(this.carX, CAR_Y, rgb(244, 160, 70), s * 14, true);
+    G.panel(30, 130, 470, 330, C.PANEL, 18);
+    G.text('MILO RACER', 60, 185, 40, C.WHITE, 'left', true);
+    G.text((this.state === R_RUN || this.state === R_CRASH ? this.score() : 0).toFixed(0), 60, 255, 60, C.YELLOW, 'left', true);
+    G.text('★ ' + this.starCount + '   best ' + this.best.toFixed(0), 60, 305, 28, C.MUTED, 'left', false);
+    G.text(f(this.speed / 9, 0, 3) + ' km/h', W - 60, 190, 44, C.WHITE, 'right', true);
+    this.drawWheel(W - 230, 860, 120, this.remoteSteer !== 0 ? this.remoteSteer * 60 : this.angle);
+    var big = null, fa = null, sub = null, col = C.YELLOW;
+    if (this.state === S_STRAIGHT) { big = this.moved ? 'Hold it straight and still...' : 'Pick up the sensor like a steering wheel'; fa = 'سنسور را مثل فرمان بردار و صاف نگه دار'; sub = 'Setup 1/2: straight wheel'; }
+    else if (this.state === S_RIGHT) { big = 'Turn RIGHT about 45° and HOLD  ↻   (' + this.turnNow.toFixed(0) + '°)'; fa = 'فرمان را به راست بچرخان و نگه دار'; sub = this.setupMsg || 'Setup 2/2: hold the turn still for a moment'; }
+    else if (this.state === R_READY) { big = 'Turn to steer!'; fa = 'برای رانندگی فرمان را بچرخان'; sub = 'Starting in ' + (Math.max(0, 2.5 - (t - this.stateT)) + 0.49).toFixed(0) + '...'; col = C.GREEN; }
+    else if (this.state === R_CRASH) { big = this.newBest ? 'NEW BEST!' : 'CRASH!'; fa = this.score().toFixed(0); sub = 'Restarting...   (OK = now)'; col = this.newBest ? C.GREEN : C.RED; }
+    if (big !== null) {
+      G.panel(380, 330, W - 380, 640, rgba(8, 16, 26, 215), 28);
+      G.text(big, W / 2, 430, 58, col, 'center', true);
+      G.textFa(fa, W / 2, 510, 46, C.WHITE);
+      G.text(sub, W / 2, 590, 32, this.setupMsg ? C.YELLOW : C.MUTED, 'center', true);
+    }
+    if (this.state === S_STRAIGHT || this.state === S_RIGHT) {
+      var need = this.state === S_STRAIGHT ? 0.7 : 0.5, ready = this.state === S_STRAIGHT ? this.moved : this.turnNow >= 15;
+      var bl = 660, br = W - 660, bt = 655;
+      G.panel(380, bt - 14, W - 380, bt + 84, rgba(8, 16, 26, 215), 18);
+      G.panel(bl, bt, br, bt + 26, rgba(40, 60, 80, 160), 12);
+      G.panel(bl, bt, bl + (br - bl) * Math.min(1, this.steadyFor / need), bt + 26, ready ? C.GREEN : C.MUTED, 12);
+      G.text('steady ' + this.steadyFor.toFixed(1) + 's   gyro ' + this.liveGyro.toFixed(0) + '°/s   ' +
+        (this.state === S_STRAIGHT ? (this.moved ? 'picked up ✓' : 'waiting for pick-up') : 'turn ' + this.turnNow.toFixed(0) + '° / need 15°') +
+        '   (OK = confirm this step)', W / 2, bt + 66, 26, C.WHITE, 'center', false);
+    }
+    if (this.lastT - this.invertedAt < 2) G.text(this.wheel.inverted ? 'Steering direction: FLIPPED' : 'Steering direction: normal', W / 2, 290, 40, C.YELLOW, 'center', true);
+    G.panel(250, H - 62, W - 400, H - 8, rgba(8, 16, 26, 190), 14);
+    G.text('Turn = steer   OK = straighten   ◀▶ = remote   ▲ = redo setup   ▼ = flip direction   BACK = games', (W - 150) / 2, H - 26, 22, rgb(200, 210, 220), 'center', false);
+  }
+  car(x, y, color, tilt, milo) {
+    ctx.save();
+    G.rotateAt(tilt, x, y);
+    var t = rgb(25, 25, 30);
+    G.panel(x - CAR_W / 2 - 8, y - CAR_H / 2 + 28, x - CAR_W / 2 + 4, y - CAR_H / 2 + 70, t, 4);
+    G.panel(x + CAR_W / 2 - 4, y - CAR_H / 2 + 28, x + CAR_W / 2 + 8, y - CAR_H / 2 + 70, t, 4);
+    G.panel(x - CAR_W / 2 - 8, y + CAR_H / 2 - 70, x - CAR_W / 2 + 4, y + CAR_H / 2 - 28, t, 4);
+    G.panel(x + CAR_W / 2 - 4, y + CAR_H / 2 - 70, x + CAR_W / 2 + 8, y + CAR_H / 2 - 28, t, 4);
+    G.panel(x - CAR_W / 2, y - CAR_H / 2, x + CAR_W / 2, y + CAR_H / 2, color, 30);
+    G.panel(x - CAR_W / 2 + 14, y - CAR_H / 2 + 30, x + CAR_W / 2 - 14, y - CAR_H / 2 + 70, rgb(170, 210, 240), 12);
+    if (milo) G.cat(x, y + 20, 1.35);
+    else G.panel(x - CAR_W / 2 + 14, y + 20, x + CAR_W / 2 - 14, y + 60, rgba(0, 0, 0, 120), 10);
+    ctx.restore();
+  }
+  drawWheel(cx, cy, r, deg) {
+    G.circle(cx, cy, r + 30, rgba(11, 21, 32, 150));
+    ctx.save();
+    G.rotateAt(deg, cx, cy);
+    G.ring(cx, cy, r, rgb(220, 225, 235), 22);
+    G.line(cx - r, cy, cx + r, cy, rgb(220, 225, 235), 16);
+    G.line(cx, cy, cx, cy + r, rgb(220, 225, 235), 16);
+    G.circle(cx, cy - r, 14, C.RED);
+    ctx.restore();
+    G.text(f(deg, 0, 0, true) + '°', cx, cy + r + 70, 30, C.WHITE, 'center', true);
+  }
+}
+</script>
+<script>
+'use strict';
+// ================================================================ app (GameView.java)
+var STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, HOME = -1;
+var GAMES = ['Milo Stars', 'Sensor Lab', 'Power Punch', 'Milo Jump', 'Milo Racer'];
+var GAMES_INFO = ['Move your hand: air mouse, collect stars', 'Live accelerometer, gyro and attitude (test)',
+  'Punch or shake as hard as you can (g)', 'Flick the sensor up to jump over rocks', 'Steer like a wheel, dodge the traffic'];
+var CARD_COLORS = [C.YELLOW, C.BLUE, C.RED, C.GREEN, rgb(244, 160, 70)];
+var MENU = ['Control mode', 'Direction setup (air mouse)', 'Invert X (left/right)', 'Invert Y (up/down)', 'Sensitivity',
+  'Max speed (tilt)', 'Dead zone', 'Recenter', 'Recalibrate gyro (hold still)', 'Reconnect sensor', 'Full screen', 'Back to game list'];
+var M_MODE = 0, M_SETUP = 1, M_INVX = 2, M_INVY = 3, M_SENS = 4, M_SPEED = 5, M_DZ = 6, M_RECENTER = 7, M_GYRO = 8,
+    M_RECONNECT = 9, M_FULL = 10, M_GAMES = 11;
+
+var link = new Link();
+var proc = new MotionProcessor(), air = new AirMouse(), world = new World(), la = new LinearAccel();
+var scenes = [null, new LabScene(), new PunchScene(), new JumpScene(), new CarScene()];
+var app = {
+  screen: HOME, homeSel: clamp(Prefs.get('lastGame', 0), 0, 4), airMode: Prefs.get('airMode', true), setup: null,
+  hasTiltCenter: false, keys: {}, last: null, needAutocal: true, wasStreaming: false, lastFrame: now(), fps: 0, rateHz: 0,
+  statT0: now(), fpsCount: 0, rateCount: 0, source: '-', speedNow: 0, readyAt: -100, seenCalibTime: -1, menuOpen: false, menuSel: 0
+};
+proc.invertX = air.invertX = Prefs.get('invX', false);
+proc.invertY = air.invertY = Prefs.get('invY', false);
+proc.sensitivity = air.sensitivity = Prefs.get('sens', 1);
+proc.maxSpeed = Prefs.get('speed', 600);
+proc.deadzoneDeg = Prefs.get('dz', 4);
+air.deadzoneDps = Prefs.get('airDz', 3);
+proc.filterTau = 0.03;
+if (Prefs.has('airU')) air.axisU = Prefs.get('airU');
+if (Prefs.has('cRoll')) { proc.setCenter(Prefs.get('cRoll', 0), Prefs.get('cPitch', 0)); app.hasTiltCenter = true; }
+
+function save() {
+  var o = { airMode: app.airMode, invX: proc.invertX, invY: proc.invertY, sens: proc.sensitivity, speed: proc.maxSpeed, dz: proc.deadzoneDeg, airDz: air.deadzoneDps };
+  if (air.axisU) o.airU = air.axisU;
+  if (app.hasTiltCenter) { o.cRoll = proc.centerRoll; o.cPitch = proc.centerPitch; }
+  Prefs.put(o);
+}
+function syncSettings() { air.invertX = proc.invertX; air.invertY = proc.invertY; air.sensitivity = proc.sensitivity; }
+function openScreen(s) { app.screen = s; if (s >= 0) Prefs.put({ lastGame: s }); app.keys = {}; }
+function startSetup() { app.setup = new AirSetup(); }
+function recenter() {
+  if (app.airMode) { world.x = W / 2; world.y = H / 2; }
+  else if (proc.lastT !== null) proc.startCalibration(now());
+}
+function streaming() { return link.state === ST.STREAMING; }
+
+function tick() {
+  var t = now(), dt = t - app.lastFrame;
+  app.lastFrame = t;
+  link.tick(t);
+  var s, isStreaming = streaming();
+  while ((s = link.poll())) {
+    app.last = s; app.rateCount++;
+    proc.update(s.p.roll, s.p.pitch, s.t);
+    la.update(s.p.ax, s.p.ay, s.p.az, s.p.roll, s.p.pitch, s.p.gyro, s.t);
+    if (app.screen > STARS) scenes[app.screen].onSample(s.p, s.t, la);
+    air.update(s.p.gx, s.p.gy, s.p.gz, s.p.roll, s.p.pitch, s.t);
+    if (app.setup && app.setup.feed(air.lastW, air.lastUp, air.lastDt)) {
+      air.axisU = app.setup.resultAxisU;
+      app.setup = null;
+      save();
+      world.x = W / 2; world.y = H / 2;
+      app.readyAt = now();
+    }
+    if (!app.airMode && app.needAutocal && !app.hasTiltCenter && !proc.isCalibrating()) { app.needAutocal = false; proc.startCalibration(s.t); }
+  }
+  if (isStreaming && !app.wasStreaming && !(app.screen === STARS && app.airMode && !air.isSetUp())) app.readyAt = t;
+  app.wasStreaming = isStreaming;
+  if (isStreaming && app.screen === STARS && app.airMode && !air.isSetUp() && !app.setup) startSetup();
+  if (app.screen > STARS) scenes[app.screen].update(t, dt);
+  if (link.state === ST.DISCONNECTED || link.state === ST.CONNECTING) app.needAutocal = true;
+  if (proc.lastCalibration && proc.calibTime !== app.seenCalibTime) {
+    app.seenCalibTime = proc.calibTime;
+    if (proc.lastCalibration[3] === 1) { app.hasTiltCenter = true; save(); if (isStreaming) app.readyAt = t; }
+    else if (isStreaming) proc.startCalibration(t);
+  }
+  syncSettings();
+  var v = app.setup ? [0, 0] : (app.airMode ? air.compute(t) : proc.compute(t));
+  app.source = (v[0] !== 0 || v[1] !== 0) ? 'SENSOR' : '-';
+  var kx = (app.keys[K.RIGHT] ? 1 : 0) - (app.keys[K.LEFT] ? 1 : 0), ky = (app.keys[K.DOWN] ? 1 : 0) - (app.keys[K.UP] ? 1 : 0);
+  if (!app.menuOpen && (kx || ky)) {
+    var n = Math.hypot(kx, ky);
+    v = limitSpeed(v[0] + kx / n * 600, v[1] + ky / n * 600, Math.max(600, air.maxSpeed));
+    app.source = 'REMOTE';
+  }
+  app.speedNow = Math.hypot(v[0], v[1]);
+  if (app.screen === STARS) world.step(v[0], v[1], dt);
+  app.fpsCount++;
+  if (t - app.statT0 >= 1) { app.fps = app.fpsCount / (t - app.statT0); app.rateHz = app.rateCount / (t - app.statT0); app.fpsCount = app.rateCount = 0; app.statT0 = t; }
+}
+
+// ---------------------------------------------------------------- input
+function fullscreen() {
+  var d = document, el = d.documentElement;
+  if (d.fullscreenElement || d.webkitFullscreenElement) { (d.exitFullscreen || d.webkitExitFullscreen).call(d); return; }
+  var req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (req) try { req.call(el); } catch (e) { /* not allowed here */ }
+}
+function onKey(k, down, repeat) {
+  if (k === K.FULL) { if (down && !repeat) fullscreen(); return; }
+  if (!down) {
+    delete app.keys[k];
+    if (app.screen > STARS && !app.menuOpen) scenes[app.screen].onKey(k, false);
+    return;
+  }
+  if (app.menuOpen) { menuKey(k); return; }
+  if (app.screen === HOME) {
+    if (k === K.UP || k === K.LEFT) app.homeSel = (app.homeSel + 4) % 5;
+    else if (k === K.DOWN || k === K.RIGHT) app.homeSel = (app.homeSel + 1) % 5;
+    else if (k === K.OK && !repeat) openScreen(app.homeSel);
+    return;
+  }
+  if (app.screen > STARS) {
+    if (k === K.OK && !repeat) scenes[app.screen].onOk(now());
+    else if (k === K.BACK || k === K.MENU) openScreen(HOME);
+    else if (!repeat) scenes[app.screen].onKey(k, true);
+    return;
+  }
+  if (k === K.OK) { if (!repeat) recenter(); }
+  else if (k === K.BACK || k === K.MENU) { app.menuOpen = true; app.menuSel = 0; }
+  else app.keys[k] = true;
+}
+function menuKey(k) {
+  if (k === K.BACK || k === K.MENU) { app.menuOpen = false; save(); }
+  else if (k === K.UP) app.menuSel = (app.menuSel + MENU.length - 1) % MENU.length;
+  else if (k === K.DOWN) app.menuSel = (app.menuSel + 1) % MENU.length;
+  else if (k === K.LEFT) adjust(-1);
+  else if (k === K.RIGHT) adjust(1);
+  else if (k === K.OK) activate();
+}
+function adjust(dir) {
+  switch (app.menuSel) {
+    case M_MODE:
+      app.airMode = !app.airMode;
+      if (!app.airMode && !app.hasTiltCenter) app.needAutocal = true;
+      if (app.airMode && !air.isSetUp() && streaming()) startSetup();
+      break;
+    case M_INVX: proc.invertX = !proc.invertX; break;
+    case M_INVY: proc.invertY = !proc.invertY; break;
+    case M_SENS: proc.sensitivity = Math.round(clamp(proc.sensitivity + 0.1 * dir, 0.3, 3) * 10) / 10; break;
+    case M_SPEED: proc.maxSpeed = clamp(proc.maxSpeed + 50 * dir, 150, 1400); break;
+    case M_DZ:
+      if (app.airMode) air.deadzoneDps = clamp(air.deadzoneDps + 0.5 * dir, 0, 15);
+      else proc.deadzoneDeg = clamp(proc.deadzoneDeg + 0.5 * dir, 0, 12);
+      break;
+  }
+  syncSettings(); save();
+}
+function activate() {
+  switch (app.menuSel) {
+    case M_MODE: case M_INVX: case M_INVY: adjust(1); break;
+    case M_SETUP: app.menuOpen = false; app.airMode = true; startSetup(); save(); break;
+    case M_RECENTER: app.menuOpen = false; recenter(); break;
+    case M_GYRO: link.cmd('c'); app.menuOpen = false; break;
+    case M_RECONNECT: link.reconnect(); app.menuOpen = false; break;
+    case M_FULL: fullscreen(); app.menuOpen = false; break;
+    case M_GAMES: app.menuOpen = false; app.setup = null; save(); openScreen(HOME); break;
+  }
+}
+window.addEventListener('keydown', function (e) {
+  var k = keyOf(e);
+  if (!k) return;
+  e.preventDefault();
+  onKey(k, true, e.repeat);
+});
+window.addEventListener('keyup', function (e) { var k = keyOf(e); if (k) { e.preventDefault(); onKey(k, false, false); } });
+// TV browsers often turn the remote's BACK key into "history back": keep one extra history entry and treat it as BACK
+try {
+  history.pushState({ milo: 1 }, '');
+  window.addEventListener('popstate', function () { onKey(K.BACK, true, false); onKey(K.BACK, false, false); history.pushState({ milo: 1 }, ''); });
+} catch (e) { /* no history API */ }
+
+// mouse / touch: tap a game card, tap = OK inside a game, top-left = back
+var view = { s: 1, ox: 0, oy: 0 };
+function onTap(cx, cy) {
+  var x = (cx - view.ox) / view.s, y = (cy - view.oy) / view.s;
+  if (app.menuOpen) {
+    var i = Math.floor((y - (50 + 115 - 45)) / 63);
+    if (i >= 0 && i < MENU.length && x > 520 && x < W - 520) { app.menuSel = i; activate(); } else { app.menuOpen = false; save(); }
+    return;
+  }
+  if (app.screen === HOME) {
+    var cw = 330, gap = 28, x0 = (W - (5 * cw + 4 * gap)) / 2;
+    for (var j = 0; j < 5; j++) if (x >= x0 + j * (cw + gap) && x <= x0 + j * (cw + gap) + cw && y >= 330 && y <= 800) { app.homeSel = j; openScreen(j); }
+    return;
+  }
+  if (x < 360 && y < 110) { onKey(K.BACK, true, false); onKey(K.BACK, false, false); return; }
+  onKey(K.OK, true, false); onKey(K.OK, false, false);
+}
+canvas.addEventListener('mousedown', function (e) { onTap(e.clientX, e.clientY); });
+canvas.addEventListener('touchstart', function (e) { if (e.touches.length) { e.preventDefault(); onTap(e.touches[0].clientX, e.touches[0].clientY); } }, { passive: false });
+
+// ---------------------------------------------------------------- drawing
+function drawHome() {
+  G.text('Choose a game', W / 2, 200, 64, '#fff', 'center', true);
+  G.textFa('یک بازی انتخاب کن', W / 2, 260, 40, C.MUTED);
+  var cw = 330, ch = 470, gap = 28, x0 = (W - (5 * cw + 4 * gap)) / 2, y0 = 330;
+  for (var i = 0; i < 5; i++) {
+    var x = x0 + i * (cw + gap), sel = i === app.homeSel, col = CARD_COLORS[i], cx = x + cw / 2, iy = y0 + 150;
+    G.panel(x, y0, x + cw, y0 + ch, sel ? rgb(36, 66, 100) : rgba(18, 32, 48, 200), 26);
+    if (sel) G.frame(x, y0, x + cw, y0 + ch, col, 26, 8);
+    if (i === STARS) { G.cat(cx - 50, iy + 10, 2.2); G.text('★', cx + 90, iy - 10, 90, col, 'center', true); }
+    else if (i === LAB) {
+      ctx.beginPath();
+      for (var k = 0; k <= 14; k++) { var px = cx - 130 + k * 20, py = iy + Math.sin(k * 0.9) * 50; if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }
+      ctx.strokeStyle = col; ctx.lineWidth = 6; ctx.stroke();
+    } else if (i === PUNCH) { G.circle(cx, iy, 70, col); G.text('8g', cx, iy + 22, 60, '#fff', 'center', true); }
+    else if (i === JUMP) { G.cat(cx - 40, iy - 30, 2.0); G.panel(cx + 50, iy + 10, cx + 110, iy + 80, rgb(130, 120, 110), 12); G.rect(x + 30, iy + 80, x + cw - 30, iy + 88, rgb(90, 140, 90)); }
+    else {
+      G.panel(cx - 95, iy - 75, cx - 15, iy + 75, col, 22); G.panel(cx - 85, iy - 55, cx - 25, iy - 25, rgb(170, 210, 240), 8); G.cat(cx - 55, iy + 25, 1.0);
+      G.ring(cx + 75, iy, 55, rgb(220, 225, 235), 12); G.line(cx + 20, iy, cx + 130, iy, rgb(220, 225, 235), 12); G.line(cx + 75, iy, cx + 75, iy + 55, rgb(220, 225, 235), 12);
+    }
+    G.text(GAMES[i], cx, y0 + 330, 46, sel ? col : '#fff', 'center', true);
+    var info = GAMES_INFO[i], cut = info.length > 22 ? info.lastIndexOf(' ', 22) : -1;
+    ctx.font = '24px ' + FONT_FA; ctx.fillStyle = C.MUTED; ctx.textAlign = 'center';
+    if (cut > 0) { ctx.fillText(info.substring(0, cut), cx, y0 + 390); ctx.fillText(info.substring(cut + 1), cx, y0 + 425); }
+    else ctx.fillText(info, cx, y0 + 390);
+  }
+  G.text('Remote: Left/Right choose   OK start   BACK = back   F = full screen', W / 2, H - 70, 30, C.MUTED, 'center', false);
+}
+function drawSetup() {
+  G.panel(W / 2 - 640, H / 2 - 260, W / 2 + 640, H / 2 + 170, rgba(8, 16, 26, 215), 30);
+  G.text('Direction setup', W / 2, H / 2 - 190, 40, rgb(164, 192, 222), 'center', true);
+  G.text('Move your hand  UP ↑  and  DOWN ↓  a few times', W / 2, H / 2 - 90, 58, C.YELLOW, 'center', true);
+  G.textFa('دستت را چند بار بالا و پایین ببر (اول بالا)', W / 2, H / 2 - 10, 48, rgb(230, 238, 250));
+  var bx = W / 2 - 400, by = H / 2 + 50;
+  G.panel(bx, by, bx + 800, by + 26, rgb(40, 56, 76), 13);
+  G.panel(bx, by, bx + 800 * app.setup.progress(), by + 26, C.YELLOW, 13);
+  var e = app.setup.error;
+  G.text(e || 'Start with UP. Slow is fine.', W / 2, H / 2 + 130, 36, e ? rgb(255, 160, 120) : rgb(150, 200, 160), 'center', true);
+}
+function latencyMs() {
+  if (link.rttMs < 0) return -1;
+  var period = app.rateHz > 1 ? 1000 / app.rateHz : 20;
+  return link.rttMs / 2 + period / 2 + (app.airMode ? 0 : proc.filterDelayMs()) + 16.7;
+}
+function drawHud() {
+  var lines = [], L = app.last;
+  if (L) {
+    lines.push('Roll ' + f(L.p.roll, 1, 7, true) + '°  Pitch ' + f(L.p.pitch, 1, 6, true) + '°');
+    if (app.airMode) {
+      lines.push('Hand X ' + f(air.rateX, 0, 6, true) + '°/s  Y ' + f(air.rateY, 0, 6, true) + '°/s');
+      lines.push('Gyro bias ' + f(air.bias[0], 1, 0, true) + ' ' + f(air.bias[1], 1, 0, true) + ' ' + f(air.bias[2], 1, 0, true));
+    } else {
+      lines.push('Gyro ' + f(L.p.gyro, 1, 6) + '°/s  Accel ' + f(L.p.accel, 2, 5) + 'g');
+      lines.push('Offset X ' + f(proc.offX, 1, 5, true) + '°  Y ' + f(proc.offY, 1, 5, true) + '°');
+    }
+  }
+  var dir = app.source === 'REMOTE' ? 'REMOTE' : (app.airMode ? air.direction() : proc.direction());
+  lines.push('Move ' + padR(dir, 10) + ' ' + f(app.speedNow, 0, 5) + ' px/s');
+  lines.push(link.rttMs >= 0 ? 'Rate ' + f(app.rateHz, 0, 3) + 'Hz  RTT ' + f(link.rttMs, 0, 3) + 'ms  est.lat ' + f(latencyMs(), 0, 3) + 'ms'
+                             : 'Rate ' + f(app.rateHz, 0, 3) + 'Hz  RTT -');
+  lines.push('invalid ' + link.invalid + '  gaps ' + link.gaps + '  reconnect ' + link.reconnects);
+  lines.push('inv X:' + (proc.invertX ? 'on' : 'off') + ' Y:' + (proc.invertY ? 'on' : 'off') + '  sens ' + proc.sensitivity.toFixed(1) +
+             '  dz ' + (app.airMode ? air.deadzoneDps.toFixed(1) + '°/s' : proc.deadzoneDeg.toFixed(1) + '°'));
+  var lh = 36, top = H - 60 - lh * lines.length;
+  G.panel(24, top - 40, 760, H - 52, rgba(11, 21, 32, 150), 14);
+  for (var i = 0; i < lines.length; i++) G.text(lines[i], 44, top + i * lh, 28, rgb(207, 224, 245), 'left', false);
+}
+function drawBanner(t) {
+  var title, sub, color, age = t - app.readyAt, st = link.state;
+  if (age < 3 && st === ST.STREAMING) { title = 'READY!  PLAY'; sub = 'آماده‌ای، بازی کن!'; color = [95, 211, 141]; }
+  else if (st === ST.STREAMING && !app.airMode && proc.isCalibrating()) {
+    title = proc.lastCalibration && proc.lastCalibration[3] === 0 ? 'Hold the sensor still' : 'Sensor connected';
+    sub = 'Hold still to start...  ثابت نگه دار'; color = [244, 201, 93];
+  } else if (st === ST.CONNECTING || st === ST.DISCONNECTED) {
+    title = (st === ST.CONNECTING ? 'Connecting' : 'Searching for sensor') + '....'.substring(0, Math.floor(t * 2) % 4);
+    sub = 'Turn on the Milo sensor  •  سنسور را روشن کن'; color = [164, 192, 222];
+  } else return;
+  var a = age < 3 && age > 2.4 ? (3 - age) / 0.6 : 1;
+  G.panel(W / 2 - 520, H / 2 - 170, W / 2 + 520, H / 2 + 80, rgba(8, 16, 26, 200 * a), 30);
+  G.text(title, W / 2, H / 2 - 50, 84, rgba(color[0], color[1], color[2], 255 * a), 'center', true);
+  G.textFa(sub, W / 2, H / 2 + 30, 44, rgba(230, 238, 250, 230 * a));
+}
+function drawMenu() {
+  G.rect(0, 0, W, H, rgba(0, 0, 0, 170));
+  var x0 = 520, y0 = 50, rowH = 63;
+  G.panel(x0, y0 - 20, W - x0, y0 + 150 + rowH * MENU.length, rgb(16, 31, 47), 24);
+  G.text('Settings', W / 2, y0 + 45, 44, '#fff', 'center', true);
+  for (var i = 0; i < MENU.length; i++) {
+    var y = y0 + 115 + i * rowH, val = '';
+    if (i === app.menuSel) G.panel(x0 + 20, y - 45, W - x0 - 20, y + 17, rgb(46, 86, 130), 12);
+    G.text(MENU[i], x0 + 50, y, 32, rgb(230, 238, 250), 'left', true);
+    switch (i) {
+      case M_MODE: val = app.airMode ? '◀ AIR MOUSE ▶' : '◀ TILT ▶'; break;
+      case M_SETUP: val = air.isSetUp() ? 'saved' : 'not set'; break;
+      case M_INVX: val = proc.invertX ? 'ON' : 'OFF'; break;
+      case M_INVY: val = proc.invertY ? 'ON' : 'OFF'; break;
+      case M_SENS: val = '◀ ' + proc.sensitivity.toFixed(1) + ' ▶'; break;
+      case M_SPEED: val = '◀ ' + proc.maxSpeed.toFixed(0) + ' ▶'; break;
+      case M_DZ: val = app.airMode ? '◀ ' + air.deadzoneDps.toFixed(1) + '°/s ▶' : '◀ ' + proc.deadzoneDeg.toFixed(1) + '° ▶'; break;
+    }
+    G.text(val, W - x0 - 50, y, 32, C.YELLOW, 'right', true);
+  }
+  G.text('Up/Down select  Left/Right change  OK activate  BACK close', W / 2, y0 + 100 + MENU.length * rowH, 20, rgb(150, 175, 200), 'center', false);
+}
+function drawStar(x, y) {
+  G.circle(x, y, STAR_R, rgb(255, 220, 100));
+  G.ring(x, y, STAR_R, rgb(248, 167, 32), 6);
+  G.text('★', x, y + 15, 44, rgb(128, 86, 13), 'center', true);
+}
+
+var bgGrad = null;
+function draw() {
+  var cw = canvas.width, chh = canvas.height, s = Math.min(cw / W, chh / H), dpr = window.devicePixelRatio || 1;
+  view.s = s / dpr; view.ox = (cw - W * s) / 2 / dpr; view.oy = (chh - H * s) / 2 / dpr;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#09111b'; ctx.fillRect(0, 0, cw, chh);
+  ctx.setTransform(s, 0, 0, s, (cw - W * s) / 2, (chh - H * s) / 2);
+  var t = now();
+  if (!bgGrad) { bgGrad = ctx.createLinearGradient(0, 0, 0, H); bgGrad.addColorStop(0, rgb(16, 29, 44)); bgGrad.addColorStop(1, rgb(9, 17, 27)); }
+  ctx.fillStyle = bgGrad; ctx.fillRect(0, 0, W, H);
+  ctx.beginPath();
+  for (var i = 0; i < W; i += 80) { ctx.moveTo(i, 0); ctx.lineTo(i, H); }
+  for (i = 0; i < H; i += 80) { ctx.moveTo(0, i); ctx.lineTo(W, i); }
+  ctx.strokeStyle = rgb(27, 42, 58); ctx.lineWidth = 2; ctx.stroke();
+
+  G.text('MILO', 40, 70, 60, rgb(233, 240, 253), 'left', true);
+  if (app.screen === STARS) G.text('★ ' + world.score, W - 40, 70, 56, C.YELLOW, 'right', true);
+  G.text('FPS ' + f(app.fps, 0, 3) + '  ' + f(app.rateHz, 0, 2) + 'Hz', W - 40, 105, 26, rgb(164, 192, 222), 'right', false);
+  var st = link.state, stColor = st === ST.STREAMING ? C.GREEN : (st === ST.CONNECTING || st === ST.NO_DATA ? C.YELLOW : C.RED);
+  G.text('● ' + st + '  WEB' + (app.screen === STARS ? '  •  ' + (app.airMode ? 'AIR MOUSE' : 'TILT') : ''), 230, 66, 32, stColor, 'left', true);
+
+  if (app.screen === HOME) drawHome();
+  else if (app.screen === STARS) {
+    drawHud();
+    drawStar(world.starX, world.starY);
+    G.cat(world.x, world.y, 1.9);
+    G.text(app.airMode ? 'Remote: arrows = move   OK = Milo to center   BACK/MENU = settings'
+                       : 'Remote: arrows = move   OK = recenter   BACK/MENU = settings', W / 2, H - 24, 26, rgb(120, 150, 180), 'center', false);
+  } else scenes[app.screen].draw(t);
+
+  if (link.detail && st !== ST.CONNECTING && st !== ST.DISCONNECTED) G.text(link.detail, W / 2, 120, 34, C.YELLOW, 'center', true);
+  if (app.screen === HOME && !link.everStreamed && st !== ST.STREAMING) {
+    G.text('Sensor not connected yet: join the Wi-Fi "Milo-Motion" (password milo-motion), then open http://192.168.4.1', W / 2, 960, 28, C.YELLOW, 'center', true);
+  }
+  if (app.screen === STARS && app.setup && st === ST.STREAMING) drawSetup();
+  else if (app.screen !== HOME) drawBanner(t);
+  if (app.menuOpen) drawMenu();
+}
+
+function resize() {
+  var dpr = window.devicePixelRatio || 1;
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+function frame() {
+  try { tick(); draw(); } catch (e) { if (window.console) console.error(e); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

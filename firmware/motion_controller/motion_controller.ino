@@ -4,7 +4,12 @@
   Board  : ESP32 Dev Module (Arduino-ESP32 core 2.x or 3.x)
   Sensor : MPU6050 on I2C   SDA=GPIO21  SCL=GPIO22  VCC=3V3  GND=GND
   Serial : 115200 baud, one JSON object per line, ~50 lines/s
-  Links: USB serial + Bluetooth LE + Wi-Fi hotspot "Milo-Motion" (UDP 4210), all at once.
+  Links: USB serial + Bluetooth LE + Wi-Fi hotspot "Milo-Motion" (UDP 4210 + web page), all at once.
+  Web panel (any TV/phone browser): join Wi-Fi "Milo-Motion" (password milo-motion), open http://192.168.4.1
+    GET /          the games page (gzipped, built into the firmware)
+    GET /events    Server-Sent Events, 50 Hz:  data: seq,t_ms,roll,pitch,gx,gy,gz,ax,ay,az
+                   event: status  data: <status>,<who>,<still>,<sensor ok>   |  event: err  data: <count>
+    GET /cmd?c=X   X = p<id> (reply "pong <id>"), c (gyro calibration), i (status)
   No external libraries (Wire.h + the core's built-in BLE/WiFi). Needs the "Huge APP" partition.
 
   Output lines:
@@ -42,6 +47,8 @@
 #include <BLE2902.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <lwip/sockets.h>
+#include "web_page.h"   // the web panel, gzipped; generated from web/index.html by tools/make_web_header.py
 
 // ---------- Configuration ----------
 static const int      PIN_SDA     = 21;
@@ -160,6 +167,7 @@ static void bleInit() {
 #define WIFI_PASS   "milo-motion"
 static const uint16_t UDP_PORT = 4210;
 static WiFiUDP udp;
+static WiFiServer http(80);      // web panel (see "Web panel" below)
 static IPAddress udpClient;
 static uint16_t udpClientPort = 0;
 static uint32_t udpLastHello = 0;
@@ -176,8 +184,9 @@ static void udpSend(char kind, const uint8_t *b, size_t n) {
 
 static void wifiInit() {
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(WIFI_SSID, WIFI_PASS, 6, 0, 2);   // channel 6, visible, max 2 clients
+  WiFi.softAP(WIFI_SSID, WIFI_PASS, 6, 0, 4);   // channel 6, visible, max 4 clients (TV app, web TVs, phone)
   udp.begin(UDP_PORT);
+  http.begin();
 }
 
 static void blePutI16(uint8_t *p, float v) {
@@ -257,6 +266,134 @@ static void udpPoll() {
   }
 }
 
+// ---------- Web panel: HTTP page + live stream (Server-Sent Events) ----------
+// For TVs without the Android app: the browser joins the hotspot and opens http://192.168.4.1.
+// Tiny hand-written HTTP server (no libraries). Stream writes are non-blocking (MSG_DONTWAIT):
+// a slow or vanished browser can never stall the 100 Hz sensor loop.
+static const int SSE_MAX = 3;
+static WiFiClient sse[SSE_MAX];
+static uint8_t sseMiss[SSE_MAX];
+static uint32_t sseLastKeepAlive = 0;
+
+static bool sseAny() {
+  for (int i = 0; i < SSE_MAX; i++) if (sse[i]) return true;
+  return false;
+}
+
+static void sseBroadcast(const char *msg) {          // msg = complete SSE message ("data: ...\n\n")
+  size_t n = strlen(msg);
+  for (int i = 0; i < SSE_MAX; i++) {
+    if (!sse[i]) continue;
+    int fd = sse[i].fd();
+    int r = fd >= 0 ? lwip_send(fd, msg, n, MSG_DONTWAIT) : -1;
+    if (r == (int)n) { sseMiss[i] = 0; continue; }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++sseMiss[i] < 100) continue;   // busy: skip this one
+    sse[i].stop();                                    // gone, or stuck for 2 s: the page reconnects by itself
+    sseMiss[i] = 0;
+  }
+}
+
+static void sseStatus(const char *status) {
+  if (!sseAny()) return;
+  char m[96];
+  snprintf(m, sizeof(m), "event: status\ndata: %s,0x%02X,%d,%d\n\n", status, whoAmI, calStill ? 1 : 0, mpuOk ? 1 : 0);
+  sseBroadcast(m);
+}
+
+static void httpHead(WiFiClient &c, const char *status, const char *type, size_t len, bool gz) {
+  char h[256];
+  snprintf(h, sizeof(h),
+           "HTTP/1.1 %s\r\nContent-Type: %s\r\n%sContent-Length: %u\r\nCache-Control: no-cache\r\n"
+           "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+           status, type, gz ? "Content-Encoding: gzip\r\n" : "", (unsigned)len);
+  c.write((const uint8_t *)h, strlen(h));
+}
+
+static void httpText(WiFiClient &c, const char *status, const char *body) {
+  httpHead(c, status, "text/plain", strlen(body), false);
+  c.write((const uint8_t *)body, strlen(body));
+}
+
+static void calibrateGyro();
+
+static void httpPoll() {
+  if (millis() - sseLastKeepAlive >= 2000) {          // keeps idle streams alive and finds dead ones
+    sseLastKeepAlive = millis();
+    if (sseAny()) sseBroadcast(":\n\n");
+  }
+  WiFiClient c = http.available();
+  if (!c) return;
+  // read the request line, then drain the headers (closing with unread data would reset the connection)
+  char req[160];
+  size_t n = 0;
+  bool lineDone = false, blank = false;
+  int lineLen = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 400 && !blank) {
+    int ch = c.read();
+    if (ch < 0) {
+      if (!c.connected()) break;
+      delay(1);
+      continue;
+    }
+    if (!lineDone) {
+      if (ch == '\n') lineDone = true;
+      else if (ch != '\r' && n < sizeof(req) - 1) req[n++] = (char)ch;
+    } else if (ch == '\n') {
+      if (lineLen == 0) blank = true;
+      lineLen = 0;
+    } else if (ch != '\r') {
+      lineLen++;
+    }
+  }
+  req[n] = '\0';
+  char *path = strchr(req, ' ');
+  if (!path) { c.stop(); return; }
+  path++;
+  char *sp = strchr(path, ' ');
+  if (sp) *sp = '\0';
+
+  if (strcmp(path, "/") == 0 || strncmp(path, "/index", 6) == 0) {
+    httpHead(c, "200 OK", "text/html; charset=utf-8", WEB_PAGE_GZ_LEN, true);
+    for (size_t off = 0; off < WEB_PAGE_GZ_LEN; off += 1024) {
+      size_t k = WEB_PAGE_GZ_LEN - off < 1024 ? WEB_PAGE_GZ_LEN - off : 1024;
+      c.write(WEB_PAGE_GZ + off, k);
+    }
+    c.stop();
+  } else if (strncmp(path, "/events", 7) == 0) {
+    int slot = -1;
+    for (int i = 0; i < SSE_MAX; i++) if (!sse[i]) { slot = i; break; }
+    if (slot < 0) { sse[0].stop(); slot = 0; }        // all busy: the oldest page gives way
+    const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\nretry: 1000\n\n";
+    c.write((const uint8_t *)h, strlen(h));
+    c.setNoDelay(true);
+    sse[slot] = c;
+    sseMiss[slot] = 0;
+    sseStatus(mpuOk ? "ready" : "no_sensor");
+  } else if (strncmp(path, "/cmd?c=", 7) == 0) {
+    const char *cmd = path + 7;
+    if (cmd[0] == 'p') {
+      char body[32];
+      snprintf(body, sizeof(body), "pong %ld", atol(cmd + 1));
+      httpText(c, "200 OK", body);
+      c.stop();
+    } else if (cmd[0] == 'c') {
+      httpText(c, "200 OK", "calibrating");
+      c.stop();
+      if (mpuOk) calibrateGyro();
+    } else {
+      httpText(c, "200 OK", mpuOk ? "ready" : "no_sensor");
+      c.stop();
+      sseStatus(mpuOk ? "ready" : "no_sensor");
+    }
+  } else {                                            // anything else (captive-portal probes...): go to the page
+    const char *h = "HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    c.write((const uint8_t *)h, strlen(h));
+    c.stop();
+  }
+}
+
 static float wrap180(float a) {
   while (a >= 180.0f) a -= 360.0f;
   while (a < -180.0f) a += 360.0f;
@@ -329,6 +466,7 @@ static void printStatus(const char *status) {
   Serial.println(line);
   uint8_t ev[4] = {0x02, whoAmI, (uint8_t)(calStill ? 1 : 0), (uint8_t)(mpuOk ? 1 : 0)};
   bleNotifyEvent(ev, sizeof(ev));
+  sseStatus(status);
 }
 
 // Average gyro readings while still. Retries if motion is detected.
@@ -401,7 +539,7 @@ void setup() {
   digitalWrite(LED_PIN, LOW);
   Serial.begin(BAUD);
   delay(200);
-  Serial.println("{\"status\":\"boot\",\"fw\":\"milo-motion-1.1-ble\"}");
+  Serial.println("{\"status\":\"boot\",\"fw\":\"milo-motion-1.2-web\"}");
   bleInit();
   wifiInit();
   mpuOk = mpuInit();
@@ -418,6 +556,7 @@ void loop() {
   pollSerialCommands();
   blePoll();
   udpPoll();
+  httpPoll();
 
   if (!mpuOk) {
     // Try to recover once per second (loose wire, sensor re-plugged...).
@@ -451,6 +590,11 @@ void loop() {
     Serial.println(line);
     uint8_t ev[2] = {0x03, (uint8_t)(failCount > 255 ? 255 : failCount)};
     bleNotifyEvent(ev, sizeof(ev));
+    if (sseAny()) {
+      char m[40];
+      snprintf(m, sizeof(m), "event: err\ndata: %d\n\n", failCount);
+      sseBroadcast(m);
+    }
     if (failCount >= MAX_FAILS) {
       mpuOk = false;
       anglesInit = false;
@@ -492,4 +636,10 @@ void loop() {
            m.ax, m.ay, m.az, accelMag);
   Serial.println(line);
   bleNotifyData((uint16_t)(seqNo - 1), roll, pitch, true, gx, gy, gz, m.ax, m.ay, m.az);
+  if (sseAny()) {
+    char ev[128];
+    snprintf(ev, sizeof(ev), "data: %lu,%lu,%.2f,%.2f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f\n\n",
+             (unsigned long)(seqNo - 1), (unsigned long)millis(), roll, pitch, gx, gy, gz, m.ax, m.ay, m.az);
+    sseBroadcast(ev);
+  }
 }

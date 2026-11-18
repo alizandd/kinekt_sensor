@@ -127,8 +127,30 @@ public class MotionTest {
         check("setup: slow waves with pauses -> done, up is up", okSlow);
     }
 
+    /** Hard UP (~44 deg), soft DOWN (~18 deg): the 90 deg mark lands after "up, down, up" (unbalanced)
+     *  -> must keep collecting, not restart, and finish with up = up. */
+    static void unevenEndSetupTest() {
+        Random r = new Random(31);
+        int ok = 0;
+        for (int g = 0; g < 20; g++) {
+            Hand h = new Hand(randomRotation(r), new double[]{0, 0, 0}, 500 + g);
+            AirMouse am = new AirMouse();
+            AirMouse.Setup s = new AirMouse.Setup();
+            h.run(am, s, STILL, 1.0);
+            for (int k = 0; k < 2 && s.step != AirMouse.Setup.DONE; k++) {        // up, down, up, down
+                smooth(h, am, s, UP, 90, 0.8);
+                smooth(h, am, s, DOWN, 40, 0.8);
+            }
+            if (s.step != AirMouse.Setup.DONE) continue;
+            am.axisU = s.resultAxisU;
+            if (h.run(am, null, new double[]{40, 0, 0}, 0.3)[1] < -500) ok++;
+        }
+        check("setup: hard up + soft down finishes without restarting (" + ok + "/20)", ok == 20);
+    }
+
     static void airMouseTests() {
         smoothSetupTests();
+        unevenEndSetupTest();
         Random r = new Random(7);
         int gripsOk = 0;
         final int GRIPS = 25;

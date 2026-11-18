@@ -1,4 +1,4 @@
-Milo-Motion firmware export  (built 2026-11-17, Arduino-ESP32 core 2.0.9, Partition: Huge APP)
+Milo-Motion firmware export  (fw 1.2-web, built 2026-11-18, Arduino-ESP32 core 2.0.9, Partition: Huge APP)
 =================================================================================
 
 نصب روی یک ESP32 جدید (ویندوز):
@@ -29,6 +29,13 @@ What the chip does after flashing
   - USB serial JSON (115200)
   - BLE name "Milo-Motion"
   - Wi-Fi hotspot  SSID "Milo-Motion"  password "milo-motion"  UDP port 4210
+  - Web games page (for TVs without the Android app, or a phone):
+      join Wi-Fi "Milo-Motion" (password milo-motion), open  http://192.168.4.1
+      same 5 games as the TV app; TV remote: arrows, OK, BACK
+
+  بازی‌ها در مرورگر (تلویزیون غیر اندرویدی یا گوشی):
+      به وای‌فای "Milo-Motion" با رمز milo-motion وصل شوید و آدرس  http://192.168.4.1  را باز کنید.
+
   Every chip flashed with this image uses the SAME BLE name and hotspot name;
   if two controllers will be used in one room, change BLE_NAME / WIFI_SSID in the source and rebuild.
 

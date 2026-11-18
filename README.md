@@ -2,7 +2,7 @@
 
 `ESP32 + MPU6050 → USB Serial (JSON lines, 115200) → Windows → Python/Tkinter game → Milo the cat`
 
-Fully offline: no Wi-Fi, no network, no external Arduino libraries.
+Fully offline (no internet, no external Arduino libraries). Links: USB serial, Bluetooth LE, and the sensor's own Wi-Fi hotspot (Android TV app + web panel).
 
 ## Layout
 ```
@@ -37,3 +37,17 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe game\serial_check.py --guided
 ```
 See `README_FA.md` for the full Persian guide (Arduino IDE, driver, hardware tests).
+
+## Web panel (TVs without the Android app, phones)
+The sensor serves the same 5 games as the Android TV app (`web/index.html`, built into the firmware):
+1. Join the Wi-Fi **Milo-Motion** (password `milo-motion`) on the TV or phone.
+2. Open **http://192.168.4.1** in the browser. TV remote: arrows, OK, BACK (F = full screen on a keyboard).
+
+API served by the sensor: `GET /` page (gzipped) · `GET /events` Server-Sent Events, 50 Hz
+`data: seq,t_ms,roll,pitch,gx,gy,gz,ax,ay,az` · `GET /cmd?c=p<id>|c|i` ping / gyro calibration / status.
+
+After editing `web/index.html`, rebuild the firmware (`firmware\build.ps1` packs it via `tools\make_web_header.py`).
+To try the page without re-flashing, with the sensor on USB:
+```powershell
+.\.venv\Scripts\python.exe tools\web_bridge.py COM3     # then open http://localhost:8000
+```

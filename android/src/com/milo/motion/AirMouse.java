@@ -172,7 +172,8 @@ public final class AirMouse {
         static final double MIN_RATE = 20;            // deg/s of horizontal rotation to count a sample
         static final double NEED_DEG = 90;            // total horizontal rotation needed (e.g. 2x up+down of 25 deg)
         static final double MIN_LINE = 0.75;          // principal share of the motion (1 = perfectly straight)
-        static final double MIN_BALANCE = 0.35;       // each direction (up, down) must be >= 35% of the motion (waving gives ~50%)
+        static final double MIN_BALANCE = 0.25;       // each direction must be >= 25% of the motion (even waving ~50%, hard up + soft down ~30%)
+        static final double GIVE_UP_DEG = 200;        // still unbalanced after this much motion: restart
 
         public int step = STEP_UP;
         public String error = null;
@@ -232,6 +233,7 @@ public final class AirMouse {
             for (double[] m : moves) { double d = dot(m, e); if (d > 0) pos += d; else neg -= d; }
             double balance = Math.min(pos, neg) / Math.max(1e-9, pos + neg);
             if (balance < MIN_BALANCE) {
+                if (total < GIVE_UP_DEG) return false;   // e.g. "up, down, up" so far: keep collecting, the next "down" balances it
                 log = String.format(java.util.Locale.US, "one-way motion (balance %.2f) -> restart", balance);
                 error = "Move UP and back DOWN, a few times";
                 reset();
