@@ -28,23 +28,30 @@
   angle changes and the accelerometer pulls the angle back to gravity, so
   gyro drift cannot accumulate. Roll is wrapped to [-180, 180).
 
-  Bluetooth LE (for the Android TV app; USB serial keeps working in parallel)
-  --------------------------------------------------------------------------
-  Name "Milo-Motion", custom GATT service (no pairing needed):
-    SERVICE  4d494c4f-0000-4a0b-9c1e-6d696c6f6d6f
-    DATA     4d494c4f-0001-...  notify, 19 bytes little-endian, 50 Hz:
-             u16 seq | i16 roll*100 | i16 pitch*100 | i16 ax mg | i16 ay mg | u8 flags(bit0=sensor ok)
-             | i16 gx*10 | i16 gy*10 | i16 gz*10 | i16 az mg
-             (gyro: bias-corrected deg/s; accel: g*1000, range +-8 g; all in sensor frame)
-    CMD      4d494c4f-0002-...  write: "p<id>" ping, "c" gyro calibration, "i" info
-    EVENT    4d494c4f-0003-...  notify: [0x01,u32 id] pong | [0x02,who,still,ok] status | [0x03,u8 count] read error
+  Bluetooth LE: a HID controller for the TV (and the Milo web app)
+  ----------------------------------------------------------------
+  The sensor pairs with the TV as a standard BLE HID device (name "Milo"), so
+  it IS a gamepad + mouse with no app on the TV. One pairing; the Milo web app
+  reads it with navigator.getGamepads() / pointer events. Composite report map:
+    Report ID 1  Mouse    : buttons(1 byte) + dx + dy + wheel (relative, i8)
+    Report ID 2  Gamepad  : buttons(1 byte) + X + Y (absolute, i8 -127..127)
+  Tilt (roll/pitch) drives the gamepad left stick; the air-mouse (gyro about
+  the up/horizontal axes) drives the mouse. The maths that used to live in the
+  Android app (MotionProcessor / AirMouse) now runs here, since the TV has no
+  app. Just-Works bonding.
+
+  The old custom GATT service is gone; the legacy Android app now uses the
+  Wi-Fi hotspot (UDP 4210) below, which is unchanged. USB serial JSON also
+  keeps working for debugging.
 */
 
 #include <Wire.h>
 #include <math.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
-#include <BLE2902.h>
+#include <BLEHIDDevice.h>
+#include <HIDTypes.h>
+#include <BLESecurity.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <lwip/sockets.h>
@@ -93,70 +100,121 @@ static uint8_t  cmdLen = 0;
 
 struct Imu { float ax, ay, az, gx, gy, gz; };
 
-// ---------- Bluetooth LE ----------
-#define BLE_NAME      "Milo-Motion"
-#define UUID_SERVICE  "4d494c4f-0000-4a0b-9c1e-6d696c6f6d6f"
-#define UUID_DATA     "4d494c4f-0001-4a0b-9c1e-6d696c6f6d6f"
-#define UUID_CMD      "4d494c4f-0002-4a0b-9c1e-6d696c6f6d6f"
-#define UUID_EVENT    "4d494c4f-0003-4a0b-9c1e-6d696c6f6d6f"
+// ---------- Bluetooth LE HID (gamepad + mouse) ----------
+#define BLE_NAME "Milo"
 
-static BLECharacteristic *bleData = nullptr;
-static BLECharacteristic *bleEvent = nullptr;
+// Composite HID report map: Report ID 1 = mouse, Report ID 2 = gamepad.
+static const uint8_t HID_REPORT_MAP[] = {
+  // ----- Mouse (Report ID 1): buttons + relative dx,dy,wheel -----
+  0x05, 0x01,        // Usage Page (Generic Desktop)
+  0x09, 0x02,        // Usage (Mouse)
+  0xA1, 0x01,        // Collection (Application)
+  0x85, 0x01,        //   Report ID (1)
+  0x09, 0x01,        //   Usage (Pointer)
+  0xA1, 0x00,        //   Collection (Physical)
+  0x05, 0x09,        //     Usage Page (Buttons)
+  0x19, 0x01,        //     Usage Minimum (1)
+  0x29, 0x03,        //     Usage Maximum (3)
+  0x15, 0x00,        //     Logical Minimum (0)
+  0x25, 0x01,        //     Logical Maximum (1)
+  0x95, 0x03,        //     Report Count (3)
+  0x75, 0x01,        //     Report Size (1)
+  0x81, 0x02,        //     Input (Data,Var,Abs) - 3 buttons
+  0x95, 0x01,        //     Report Count (1)
+  0x75, 0x05,        //     Report Size (5)
+  0x81, 0x03,        //     Input (Const) - padding
+  0x05, 0x01,        //     Usage Page (Generic Desktop)
+  0x09, 0x30,        //     Usage (X)
+  0x09, 0x31,        //     Usage (Y)
+  0x09, 0x38,        //     Usage (Wheel)
+  0x15, 0x81,        //     Logical Minimum (-127)
+  0x25, 0x7F,        //     Logical Maximum (127)
+  0x75, 0x08,        //     Report Size (8)
+  0x95, 0x03,        //     Report Count (3)
+  0x81, 0x06,        //     Input (Data,Var,Rel) - X,Y,Wheel
+  0xC0,              //   End Collection
+  0xC0,              // End Collection
+  // ----- Gamepad (Report ID 2): 8 buttons + absolute X,Y -----
+  0x05, 0x01,        // Usage Page (Generic Desktop)
+  0x09, 0x05,        // Usage (Gamepad)
+  0xA1, 0x01,        // Collection (Application)
+  0x85, 0x02,        //   Report ID (2)
+  0x05, 0x09,        //   Usage Page (Buttons)
+  0x19, 0x01,        //   Usage Minimum (1)
+  0x29, 0x08,        //   Usage Maximum (8)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x01,        //   Logical Maximum (1)
+  0x95, 0x08,        //   Report Count (8)
+  0x75, 0x01,        //   Report Size (1)
+  0x81, 0x02,        //   Input (Data,Var,Abs) - 8 buttons
+  0x05, 0x01,        //   Usage Page (Generic Desktop)
+  0x09, 0x30,        //   Usage (X)
+  0x09, 0x31,        //   Usage (Y)
+  0x15, 0x81,        //   Logical Minimum (-127)
+  0x25, 0x7F,        //   Logical Maximum (127)
+  0x75, 0x08,        //   Report Size (8)
+  0x95, 0x02,        //   Report Count (2)
+  0x81, 0x02,        //   Input (Data,Var,Abs) - X,Y
+  0xC0               // End Collection
+};
+
+static BLEHIDDevice   *hidDev   = nullptr;
+static BLECharacteristic *hidMouse = nullptr;   // input report ID 1
+static BLECharacteristic *hidPad   = nullptr;   // input report ID 2
 static volatile bool bleConnected = false;
 static volatile bool bleRestartAdv = false;
-static portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
-static char bleCmd[24];             // written by the BLE task, consumed in loop()
-static volatile bool bleCmdReady = false;
 
 class MiloServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *s, esp_ble_gatts_cb_param_t *param) override {
     bleConnected = true;
-    // 7.5-15 ms interval, no slave latency, 1 s supervision timeout (units: 1.25 ms / 10 ms).
-    // Short timeout => the TV notices a power-cut quickly and can reconnect after reboot.
+    // 7.5-15 ms interval, no latency, 1 s supervision timeout (units 1.25 ms / 10 ms):
+    // snappy input, and the TV notices a power-cut quickly and reconnects after reboot.
     s->updateConnParams(param->connect.remote_bda, 6, 12, 0, 100);
   }
   void onDisconnect(BLEServer *) override { bleConnected = false; bleRestartAdv = true; }
-};
-
-class MiloCmdCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *c) override {
-    size_t n = c->getLength();
-    if (n == 0 || bleCmdReady) return;           // previous command not handled yet: drop
-    if (n > sizeof(bleCmd) - 1) n = sizeof(bleCmd) - 1;
-    portENTER_CRITICAL(&bleMux);
-    memcpy(bleCmd, c->getData(), n);
-    bleCmd[n] = '\0';
-    bleCmdReady = true;
-    portEXIT_CRITICAL(&bleMux);
-  }
 };
 
 static void bleInit() {
   BLEDevice::init(BLE_NAME);
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new MiloServerCallbacks());
-  BLEService *svc = server->createService(UUID_SERVICE);
-  bleData = svc->createCharacteristic(UUID_DATA, BLECharacteristic::PROPERTY_NOTIFY);
-  bleData->addDescriptor(new BLE2902());
-  bleEvent = svc->createCharacteristic(UUID_EVENT, BLECharacteristic::PROPERTY_NOTIFY);
-  bleEvent->addDescriptor(new BLE2902());
-  BLECharacteristic *cmd = svc->createCharacteristic(
-      UUID_CMD, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-  cmd->setCallbacks(new MiloCmdCallbacks());
-  svc->start();
 
-  // 128-bit UUID + name do not fit in one 31-byte packet: name goes in the scan response.
+  hidDev = new BLEHIDDevice(server);
+  hidMouse = hidDev->inputReport(1);
+  hidPad   = hidDev->inputReport(2);
+  hidDev->manufacturer()->setValue("Milo");
+  hidDev->pnp(0x02, 0xE502, 0xA111, 0x0210);      // USB vendor source, arbitrary IDs
+  hidDev->hidInfo(0x00, 0x01);                     // not localized, remote-wake capable
+  hidDev->reportMap((uint8_t *)HID_REPORT_MAP, sizeof(HID_REPORT_MAP));
+  hidDev->startServices();
+  hidDev->setBatteryLevel(100);
+
+  // Just-Works bonding so the TV stores the pairing and reconnects on its own.
+  BLESecurity *sec = new BLESecurity();
+  sec->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+  sec->setCapability(ESP_IO_CAP_NONE);
+  sec->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+
   BLEAdvertising *adv = BLEDevice::getAdvertising();
-  BLEAdvertisementData advData;
-  advData.setFlags(0x06);  // LE general discoverable, BR/EDR not supported
-  advData.setCompleteServices(BLEUUID(UUID_SERVICE));
-  BLEAdvertisementData scanData;
-  scanData.setName(BLE_NAME);
-  adv->setAdvertisementData(advData);
-  adv->setScanResponseData(scanData);
+  adv->setAppearance(ESP_BLE_APPEARANCE_HID_GAMEPAD);
+  adv->addServiceUUID(hidDev->hidService()->getUUID());
   adv->setMinInterval(0x20);  // 20 ms: fast discovery
   adv->setMaxInterval(0x40);
   BLEDevice::startAdvertising();
+}
+
+// Send one HID report. buttons+axes; mouse is relative, gamepad absolute.
+static void hidSendMouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+  if (!bleConnected || !hidMouse) return;
+  uint8_t r[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel };
+  hidMouse->setValue(r, sizeof(r));
+  hidMouse->notify();
+}
+static void hidSendPad(uint8_t buttons, int8_t x, int8_t y) {
+  if (!bleConnected || !hidPad) return;
+  uint8_t r[3] = { buttons, (uint8_t)x, (uint8_t)y };
+  hidPad->setValue(r, sizeof(r));
+  hidPad->notify();
 }
 
 // ---------- Wi-Fi hotspot + UDP (fallback when the TV has no Bluetooth) ----------
@@ -198,11 +256,13 @@ static void blePutI16(uint8_t *p, float v) {
   p[1] = (uint8_t)((s >> 8) & 0xFF);
 }
 
+// The raw 19-byte packet still goes to UDP clients (the legacy Android app's
+// Wi-Fi fallback and the serial/web debug path). The TV gets input over HID,
+// not this packet.
 static void bleNotifyData(uint16_t seq, float r, float p, bool ok,
                           float gx, float gy, float gz, float ax, float ay, float az) {
-  bool toBle = bleConnected && bleData;
-  if (!toBle && !udpActive()) return;
-  uint8_t b[19];   // must stay <= 20 bytes (default BLE MTU payload)
+  if (!udpActive()) return;
+  uint8_t b[19];
   b[0] = seq & 0xFF;
   b[1] = seq >> 8;
   blePutI16(b + 2, r * 100.0f);
@@ -214,18 +274,11 @@ static void bleNotifyData(uint16_t seq, float r, float p, bool ok,
   blePutI16(b + 13, gy * 10.0f);
   blePutI16(b + 15, gz * 10.0f);
   blePutI16(b + 17, az * 1000.0f);
-  if (toBle) {
-    bleData->setValue(b, sizeof(b));
-    bleData->notify();
-  }
   udpSend('D', b, sizeof(b));
 }
 
-static void bleNotifyEvent(const uint8_t *b, size_t n) {   // events go to BLE and UDP clients
+static void bleNotifyEvent(const uint8_t *b, size_t n) {   // events go to UDP clients only
   udpSend('E', b, n);
-  if (!bleConnected || !bleEvent) return;
-  bleEvent->setValue((uint8_t *)b, n);
-  bleEvent->notify();
 }
 
 static void bleSendPong(uint32_t id) {
@@ -240,14 +293,6 @@ static void blePoll() {
     bleRestartAdv = false;
     delay(50);
     BLEDevice::startAdvertising();
-  }
-  if (bleCmdReady) {
-    char local[sizeof(bleCmd)];
-    portENTER_CRITICAL(&bleMux);
-    memcpy(local, bleCmd, sizeof(local));
-    bleCmdReady = false;
-    portEXIT_CRITICAL(&bleMux);
-    handleCommand(local, true);
   }
 }
 
@@ -534,6 +579,70 @@ static void pollSerialCommands() {
   }
 }
 
+// ---------- Motion -> HID (ported from MotionProcessor.java / AirMouse.java) ----------
+// The TV has no app, so the maths that used to run in the Android app runs here.
+static const float OUT_DT = (OUTPUT_DIV * SAMPLE_US) * 1e-6f;   // 0.02 s at 50 Hz
+
+static float applyDeadzoneF(float v, float dz) {
+  float a = fabsf(v);
+  return a <= dz ? 0.0f : copysignf(a - dz, v);
+}
+static int8_t clampI8(long v) { return (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v)); }
+
+// Tilt -> gamepad left stick. Hold the sensor level = center (0,0); tilt from
+// level drives the stick. Roll -> X (steering), pitch -> Y. Config mirrors
+// MotionProcessor: deadzone 4 deg, full tilt 30 deg, clamp 60 deg, tau 0.05 s.
+static float tfRoll = 0, tfPitch = 0;
+static bool  tfInit = false;
+static void tiltToStick(float roll, float pitch, int8_t *outX, int8_t *outY) {
+  const float DZ = 4.0f, FULL = 30.0f, MAXA = 60.0f, TAU = 0.05f;
+  if (!tfInit) { tfRoll = roll; tfPitch = pitch; tfInit = true; }
+  else {
+    float a = OUT_DT / (TAU + OUT_DT);
+    tfRoll  = wrap180(tfRoll + a * wrap180(roll - tfRoll));
+    tfPitch = tfPitch + a * (pitch - tfPitch);
+  }
+  float dx = tfRoll  >  MAXA ? MAXA : (tfRoll  < -MAXA ? -MAXA : tfRoll);
+  float dy = tfPitch >  MAXA ? MAXA : (tfPitch < -MAXA ? -MAXA : tfPitch);
+  float span = FULL - DZ; if (span < 1e-6f) span = 1e-6f;
+  float x = applyDeadzoneF(dx, DZ) / span;
+  float y = applyDeadzoneF(dy, DZ) / span;
+  float mag = sqrtf(x * x + y * y);
+  if (mag > 1.0f) { x /= mag; y /= mag; }
+  *outX = clampI8(lroundf(x * 127.0f));
+  *outY = clampI8(lroundf(y * 127.0f));
+}
+
+// Air-mouse -> relative mouse. X = rotation about the up axis (grip-independent,
+// AirMouse.upFromAngles + yaw); Y = pitch rate (the fixed vertical axis the
+// design spec chose instead of the app's learned "wave up/down" setup).
+// gx,gy,gz are already bias-corrected in loop(). Fractional remainder is kept
+// so slow motion is not lost to int8 rounding.
+static float amUp[3] = {0, 0, 1};
+static float amAccX = 0, amAccY = 0;
+static float dot3(const float *a, const float *b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+static void airMouse(float gx, float gy, float gz, float roll, float pitch, int8_t *outX, int8_t *outY) {
+  const float DZ = 3.0f, GAIN = 40.0f, SIGN_X = -1.0f;
+  float r = roll * 0.0174532925f, p = pitch * 0.0174532925f;
+  float u[3] = { -sinf(p), sinf(r) * cosf(p), cosf(r) * cosf(p) };
+  float a = OUT_DT / (0.15f + OUT_DT);
+  for (int i = 0; i < 3; i++) amUp[i] += a * (u[i] - amUp[i]);
+  float n = sqrtf(dot3(amUp, amUp)); if (n < 1e-9f) n = 1e-9f;
+  float un[3] = { amUp[0]/n, amUp[1]/n, amUp[2]/n };
+  float w[3] = { gx, gy, gz };
+  float rx = SIGN_X * dot3(w, un);     // turn the hand about vertical -> cursor X
+  float ry = gy;                        // fixed vertical axis (pitch rate)
+  rx = applyDeadzoneF(rx, DZ);
+  ry = applyDeadzoneF(ry, DZ);
+  amAccX += rx * GAIN * OUT_DT;
+  amAccY += ry * GAIN * OUT_DT;
+  long dxp = lroundf(amAccX), dyp = lroundf(amAccY);
+  if (dxp > 127) dxp = 127; if (dxp < -127) dxp = -127;
+  if (dyp > 127) dyp = 127; if (dyp < -127) dyp = -127;
+  amAccX -= dxp; amAccY -= dyp;
+  *outX = (int8_t)dxp; *outY = (int8_t)dyp;
+}
+
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
@@ -626,6 +735,17 @@ void loop() {
 
   if (++outCounter < OUTPUT_DIV) return;
   outCounter = 0;
+
+  // The TV sees the controller over HID: tilt -> gamepad stick, air-mouse ->
+  // mouse. One Bluetooth pairing; the Milo web app reads gamepad + pointer.
+  if (bleConnected) {
+    int8_t px, py;
+    tiltToStick(roll, pitch, &px, &py);
+    hidSendPad(0, px, py);
+    int8_t mx, my;
+    airMouse(gx, gy, gz, roll, pitch, &mx, &my);
+    if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
+  }
 
   float gyroMag  = sqrtf(gx * gx + gy * gy + gz * gz);
   float accelMag = sqrtf(m.ax * m.ax + m.ay * m.ay + m.az * m.az);
