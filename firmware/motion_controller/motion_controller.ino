@@ -58,8 +58,13 @@
 #include "web_page.h"   // the web panel, gzipped; generated from web/index.html by tools/make_web_header.py
 
 // ---------- Configuration ----------
-static const int      PIN_SDA     = 21;
+#if CONFIG_IDF_TARGET_ESP32S3
+static const int      PIN_SDA     = 41;       // ESP32-S3 test board (GPIO22 does not exist on S3)
+static const int      PIN_SCL     = 42;
+#else
+static const int      PIN_SDA     = 21;       // classic ESP32 sensor
 static const int      PIN_SCL     = 22;
+#endif
 static const int      LED_PIN     = 2;        // on-board LED on most ESP32 Dev boards
 static const uint32_t BAUD        = 115200;
 static const uint32_t I2C_HZ      = 400000;
