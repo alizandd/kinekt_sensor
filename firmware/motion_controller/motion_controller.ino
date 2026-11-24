@@ -734,56 +734,79 @@ static void airMouse(float gx, float gy, float gz, float roll, float pitch, int8
   *outX = (int8_t)dxp; *outY = (int8_t)dyp;
 }
 
-// ---------- TV remote: tilt moves the selection, BOOT = OK/Back/Home ----------
-// Like a D-pad remote: tilt steps the TV's item selection (arrow keys, with
-// auto-repeat while held), and the S3 board's BOOT button (GPIO0) is OK (tap),
-// Back (short hold) and Home (long hold). A gamepad is still sent so the Milo
-// web app's tilt games work. No free mouse cursor.
+// ---------- Control scheme ----------
+// Two input modes for the motion sensor:
+//   AIR_MOUSE (default) - motion moves the TV cursor; it hovers over items and
+//                         the user clicks (OK) to enter. This is the TV-UI mode.
+//   GAME               - motion is the gamepad left stick (for the Milo games).
+// The air-mouse on/off button toggles between them; in GAME the air-mouse is
+// off, so entering a game and switching to GAME gives the "sensor like before".
+//
+// Buttons (the product has real keys; see the GPIO map below). On this S3 test
+// board only BOOT (GPIO0) is wired: tap = OK/click, long hold = toggle mode.
+// The D-pad / OK / Back / Home keys drive the TV UI WITHOUT the air-mouse
+// (HID keyboard). Wire them to the DPAD_* pins to enable; -1 = not wired.
 #define BOOT_BTN 0
+static const int DPAD_UP = -1, DPAD_DOWN = -1, DPAD_LEFT = -1, DPAD_RIGHT = -1,
+                 BTN_OK = -1, BTN_BACK = -1, BTN_HOME = -1;   // set GPIOs on the product
+
+enum { MODE_AIR_MOUSE = 0, MODE_GAME = 1 };
+static int   gMode = MODE_AIR_MOUSE;
 static int8_t lastPadX = 0, lastPadY = 0;
 
-// Tilt past the edge -> one arrow key, repeating while held.
-static int      navKey = 0;
-static uint32_t navNext = 0;
-static void navFromTilt(int8_t px, int8_t py) {
-  const int TH = 70;   // ~55% of full tilt before a step fires
-  int key = 0;
-  if (abs(px) > TH || abs(py) > TH) {
-    if (abs(px) >= abs(py)) key = (px > 0) ? KEY_RIGHT : KEY_LEFT;
-    else                    key = (py > 0) ? KEY_DOWN  : KEY_UP;
+// Physical remote keys (work in any mode, independent of the air-mouse).
+struct KeyBtn { int pin; uint8_t key; uint16_t cons; bool down; };
+static KeyBtn keyBtns[] = {
+  { DPAD_UP,    KEY_UP,    RC_UP,   false },
+  { DPAD_DOWN,  KEY_DOWN,  RC_DOWN, false },
+  { DPAD_LEFT,  KEY_LEFT,  RC_LEFT, false },
+  { DPAD_RIGHT, KEY_RIGHT, RC_RIGHT,false },
+  { BTN_OK,     KEY_ENTER, RC_OK,   false },
+  { BTN_BACK,   KEY_BACKSPACE, RC_BACK, false },
+  { BTN_HOME,   0,         RC_HOME, false },
+};
+static void pollKeys() {
+  for (size_t i = 0; i < sizeof(keyBtns) / sizeof(keyBtns[0]); i++) {
+    KeyBtn &b = keyBtns[i];
+    if (b.pin < 0) continue;
+    bool down = digitalRead(b.pin) == LOW;
+    if (down && !b.down) {            // press edge -> tap the key
+      if (b.key) hidTapKey(b.key);
+      hidTapConsumer(b.cons);         // also send the consumer code (TV back/home/ok)
+    }
+    b.down = down;
   }
-  uint32_t now = millis();
-  if (key == 0) { navKey = 0; return; }
-  if (key != navKey) { navKey = key; navNext = now + 450; hidTapKey((uint8_t)key); }
-  else if (now >= navNext) { navNext = now + 300; hidTapKey((uint8_t)key); }
 }
 
-// BOOT button: tap (<500 ms) = OK; short hold (0.5-1.5 s) = Back;
-// long hold (>=1.5 s) = Home.
+// BOOT button: tap = OK (air-mouse click) ; long hold (>=1.5 s) = toggle mode.
 static bool     btnDown = false;
 static uint32_t btnT0 = 0;
 static bool     btnLong = false;
+static void mouseClick(uint8_t button) { hidSendMouse(button, 0, 0, 0); delay(12); hidSendMouse(0x00, 0, 0, 0); }
 static void pollButton() {
   bool down = digitalRead(BOOT_BTN) == LOW;
   uint32_t now = millis();
   if (down && !btnDown) { btnDown = true; btnT0 = now; btnLong = false; }
   else if (down && btnDown) {
-    if (!btnLong && now - btnT0 >= 1500) {   // long hold: Home (once)
+    if (!btnLong && now - btnT0 >= 1500) {   // long hold: toggle air-mouse <-> game
       btnLong = true;
-      hidTapConsumer(RC_HOME);
+      gMode = (gMode == MODE_AIR_MOUSE) ? MODE_GAME : MODE_AIR_MOUSE;
+      Serial.printf("{\"mode\":\"%s\"}\n", gMode == MODE_AIR_MOUSE ? "air_mouse" : "game");
     }
   } else if (!down && btnDown) {
     btnDown = false;
-    uint32_t held = now - btnT0;
-    if (btnLong) { /* Home already sent */ }
-    else if (held >= 500) { hidTapKey(KEY_BACKSPACE); hidTapConsumer(RC_BACK); }  // Back
-    else { hidTapKey(KEY_ENTER); }                                               // OK
+    if (!btnLong) {                           // tap = OK / click / gamepad A
+      if (gMode == MODE_AIR_MOUSE) { mouseClick(0x01); hidTapKey(KEY_ENTER); }
+      else { hidSendPad(0x01, lastPadX, lastPadY); delay(12); hidSendPad(0x00, lastPadX, lastPadY); }
+    }
   }
 }
 
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   pinMode(BOOT_BTN, INPUT_PULLUP);
+  for (size_t i = 0; i < sizeof(keyBtns) / sizeof(keyBtns[0]); i++)
+    if (keyBtns[i].pin >= 0) pinMode(keyBtns[i].pin, INPUT_PULLUP);
   digitalWrite(LED_PIN, LOW);
   Serial.begin(BAUD);
   delay(200);
@@ -804,6 +827,7 @@ void loop() {
   pollSerialCommands();
   blePoll();
   pollButton();
+  pollKeys();
   udpPoll();
   httpPoll();
 
@@ -876,15 +900,20 @@ void loop() {
   if (++outCounter < OUTPUT_DIV) return;
   outCounter = 0;
 
-  // Tilt steps the selection with arrow keys (item-by-item, not a free cursor);
-  // the BOOT button is OK/Back/Home. A gamepad is also sent so the Milo web
-  // app's tilt games still work. One Bluetooth pairing.
+  // AIR_MOUSE: motion moves the TV cursor (hover + click to enter). GAME: motion
+  // is the gamepad stick for the Milo games. The physical D-pad keys (pollKeys)
+  // drive the TV UI in either mode. One Bluetooth pairing.
   if (bleConnected) {
-    int8_t px, py;
-    tiltToStick(roll, pitch, &px, &py);
-    lastPadX = px; lastPadY = py;
-    navFromTilt(px, py);
-    hidSendPad(0, px, py);
+    if (gMode == MODE_AIR_MOUSE) {
+      int8_t mx, my;
+      airMouse(gx, gy, gz, roll, pitch, &mx, &my);
+      if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
+    } else {
+      int8_t px, py;
+      tiltToStick(roll, pitch, &px, &py);
+      lastPadX = px; lastPadY = py;
+      hidSendPad(0, px, py);
+    }
   }
 
   float gyroMag  = sqrtf(gx * gx + gy * gy + gz * gz);
