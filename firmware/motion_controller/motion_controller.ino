@@ -778,26 +778,35 @@ static void pollKeys() {
   }
 }
 
-// BOOT button: tap = OK (air-mouse click) ; long hold (>=1.5 s) = toggle mode.
+// BOOT button = the mouse's left button, like a real mouse:
+//   tap = click, hold + move = drag / scroll, release = button up.
+// Hold >=2 s WITHOUT moving = toggle air-mouse <-> game (a drag never toggles).
+// In GAME mode it is the gamepad A button (down/up).
 static bool     btnDown = false;
 static uint32_t btnT0 = 0;
-static bool     btnLong = false;
-static void mouseClick(uint8_t button) { hidSendMouse(button, 0, 0, 0); delay(12); hidSendMouse(0x00, 0, 0, 0); }
+static bool     btnToggled = false;
+static uint32_t dragDist = 0;              // cursor travel while held (counts)
+static uint8_t  mouseButtons() { return (btnDown && !btnToggled && gMode == MODE_AIR_MOUSE) ? 0x01 : 0x00; }
 static void pollButton() {
   bool down = digitalRead(BOOT_BTN) == LOW;
   uint32_t now = millis();
-  if (down && !btnDown) { btnDown = true; btnT0 = now; btnLong = false; }
-  else if (down && btnDown) {
-    if (!btnLong && now - btnT0 >= 1500) {   // long hold: toggle air-mouse <-> game
-      btnLong = true;
+  if (down && !btnDown) {                   // press
+    btnDown = true; btnT0 = now; btnToggled = false; dragDist = 0;
+    if (gMode == MODE_AIR_MOUSE) hidSendMouse(0x01, 0, 0, 0);
+    else hidSendPad(0x01, lastPadX, lastPadY);
+  } else if (down && btnDown) {
+    if (!btnToggled && now - btnT0 >= 2000 && dragDist < 15) {   // still hold: toggle mode
+      btnToggled = true;
+      if (gMode == MODE_AIR_MOUSE) hidSendMouse(0x00, 0, 0, 0);   // release before switching
+      else hidSendPad(0x00, lastPadX, lastPadY);
       gMode = (gMode == MODE_AIR_MOUSE) ? MODE_GAME : MODE_AIR_MOUSE;
       Serial.printf("{\"mode\":\"%s\"}\n", gMode == MODE_AIR_MOUSE ? "air_mouse" : "game");
     }
-  } else if (!down && btnDown) {
+  } else if (!down && btnDown) {            // release
     btnDown = false;
-    if (!btnLong) {                           // tap = OK / click / gamepad A
-      if (gMode == MODE_AIR_MOUSE) { hidTapKey(KEY_ENTER); }   // air-mouse only hovers; Enter acts
-      else { hidSendPad(0x01, lastPadX, lastPadY); delay(12); hidSendPad(0x00, lastPadX, lastPadY); }
+    if (!btnToggled) {
+      if (gMode == MODE_AIR_MOUSE) hidSendMouse(0x00, 0, 0, 0);
+      else hidSendPad(0x00, lastPadX, lastPadY);
     }
   }
 }
@@ -907,12 +916,15 @@ void loop() {
     if (gMode == MODE_AIR_MOUSE) {
       int8_t mx, my;
       airMouse(gx, gy, gz, roll, pitch, &mx, &my);
-      if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
+      if (mx != 0 || my != 0) {
+        hidSendMouse(mouseButtons(), mx, my, 0);          // button held = drag
+        if (btnDown) dragDist += abs(mx) + abs(my);
+      }
     } else {
       int8_t px, py;
       tiltToStick(roll, pitch, &px, &py);
       lastPadX = px; lastPadY = py;
-      hidSendPad(0, px, py);
+      hidSendPad((btnDown && !btnToggled) ? 0x01 : 0x00, px, py);   // keep A held while pressed
     }
   }
 
