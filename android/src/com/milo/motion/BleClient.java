@@ -18,15 +18,20 @@ import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.os.ParcelUuid;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.lang.reflect.Method;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * Bluetooth LE link: finds "Milo-Motion" by service UUID, connects, subscribes to DATA/EVENT,
+ * Bluetooth LE link. A Milo X controller that is already paired with the TV (it is the TV's remote)
+ * is used directly: the app opens GATT on that bonded device, no scan, and shares the remote's own
+ * link. Otherwise it scans for an old "Milo-Motion" sensor by service UUID. Then it connects, subscribes to DATA/EVENT,
  * pings once per second and reconnects automatically. All BLE calls run on the main looper.
  */
 @SuppressLint("MissingPermission")  // permissions are checked by MainActivity before start()
@@ -45,6 +50,9 @@ public final class BleClient extends Link {
     private BluetoothGattCharacteristic cmdChar;
     private boolean running = false, scanning = false, ready = false;
     private double connectStartT = 0;
+    // Paired Milo X: tried first; after it turns out not to carry the Milo service, scan instead for a while.
+    private boolean viaPaired = false, refreshed = false;
+    private double pairedSkipUntil = 0;
     private final Runnable scanTask = this::scanLoop;   // one instance so removeCallbacks works
 
     public BleClient(Context ctx, ConcurrentLinkedQueue<Sample> out) {
@@ -103,6 +111,13 @@ public final class BleClient extends Link {
             h.postDelayed(scanTask, 2000);
             return;
         }
+        if (!scanning && now() >= pairedSkipUntil) {
+            BluetoothDevice paired = pairedMilo();
+            if (paired != null) {
+                connect(paired, paired.getName(), true);
+                return;
+            }
+        }
         if (!scanning) {
             ScanFilter f = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SERVICE)).build();
             ScanSettings s = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
@@ -124,16 +139,51 @@ public final class BleClient extends Link {
         scanning = false;
     }
 
+    /** A bonded Bluetooth LE device named "Milo X…" (the controller paired as the TV's remote), or null. */
+    private BluetoothDevice pairedMilo() {
+        try {
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded == null) return null;
+            for (BluetoothDevice d : bonded) {
+                String n = d.getName();
+                int t = d.getType();
+                if (n != null && n.startsWith("Milo X")
+                        && (t == BluetoothDevice.DEVICE_TYPE_LE || t == BluetoothDevice.DEVICE_TYPE_DUAL)) {
+                    return d;
+                }
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "no permission to list paired devices: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private void connect(BluetoothDevice d, String name, boolean paired) {
+        viaPaired = paired;
+        refreshed = false;
+        deviceName = (name != null ? name : "Milo") + " " + d.getAddress();
+        setState(CONNECTING, paired ? deviceName + " (paired remote)" : deviceName);
+        connectStartT = now();
+        gatt = d.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE);
+    }
+
+    /** Drops the TV's cached GATT table (hidden API), so a service added by a firmware update shows up. */
+    private static boolean refreshCache(BluetoothGatt g) {
+        try {
+            Method m = g.getClass().getMethod("refresh");
+            Object r = m.invoke(g);
+            return r instanceof Boolean && (Boolean) r;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private final ScanCallback scanCb = new ScanCallback() {
         @Override public void onScanResult(int type, ScanResult r) {
             if (gatt != null || !running) return;
             stopScan();
-            BluetoothDevice d = r.getDevice();
             String n = r.getScanRecord() != null ? r.getScanRecord().getDeviceName() : null;
-            deviceName = (n != null ? n : "Milo") + " " + d.getAddress();
-            setState(CONNECTING, deviceName);
-            connectStartT = now();
-            gatt = d.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE);
+            connect(r.getDevice(), n, false);
         }
 
         @Override public void onScanFailed(int code) {
@@ -173,8 +223,18 @@ public final class BleClient extends Link {
             h.post(() -> {
                 if (g != gatt) return;
                 BluetoothGattService svc = g.getService(SERVICE);
+                if (svc == null && viaPaired && !refreshed) {
+                    // The TV may hold the remote's GATT table from before the Milo service existed.
+                    refreshed = true;
+                    if (refreshCache(g)) {
+                        Log.i(TAG, "Milo service missing on the paired remote; refreshed the GATT cache, rediscovering");
+                        h.postDelayed(() -> { if (g == gatt) g.discoverServices(); }, 300);
+                        return;
+                    }
+                }
                 if (svc == null) {
-                    setState(DISCONNECTED, "Milo service not found");
+                    setState(DISCONNECTED, viaPaired ? "paired Milo X has no motion service (update its firmware?)" : "Milo service not found");
+                    if (viaPaired) pairedSkipUntil = now() + 30.0;  // look for an old sensor meanwhile
                     closeGatt();
                     h.postDelayed(scanTask, 2000);
                     return;
