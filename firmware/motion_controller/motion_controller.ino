@@ -173,7 +173,38 @@ static const uint8_t HID_REPORT_MAP[] = {
   0x75, 0x10,        //   Report Size (16)
   0x95, 0x01,        //   Report Count (1)
   0x81, 0x00,        //   Input (Data,Array) - one usage code
+  0xC0,              // End Collection
+  // ----- Keyboard (Report ID 4): arrows + Enter + Backspace drive the TV UI -----
+  0x05, 0x01,        // Usage Page (Generic Desktop)
+  0x09, 0x06,        // Usage (Keyboard)
+  0xA1, 0x01,        // Collection (Application)
+  0x85, 0x04,        //   Report ID (4)
+  0x05, 0x07,        //   Usage Page (Keyboard/Keypad)
+  0x19, 0xE0,        //   Usage Minimum (Left Control)
+  0x29, 0xE7,        //   Usage Maximum (Right GUI)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x01,        //   Logical Maximum (1)
+  0x75, 0x01,        //   Report Size (1)
+  0x95, 0x08,        //   Report Count (8)
+  0x81, 0x02,        //   Input (Data,Var,Abs) - modifier byte
+  0x95, 0x01,        //   Report Count (1)
+  0x75, 0x08,        //   Report Size (8)
+  0x81, 0x03,        //   Input (Const) - reserved byte
+  0x95, 0x06,        //   Report Count (6)
+  0x75, 0x08,        //   Report Size (8)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x65,        //   Logical Maximum (101)
+  0x05, 0x07,        //   Usage Page (Keyboard/Keypad)
+  0x19, 0x00,        //   Usage Minimum (0)
+  0x29, 0x65,        //   Usage Maximum (101)
+  0x81, 0x00,        //   Input (Data,Array) - up to 6 keys
   0xC0               // End Collection
+};
+
+// Keyboard usages the TV UI reacts to.
+enum {
+  KEY_RIGHT = 0x4F, KEY_LEFT = 0x50, KEY_DOWN = 0x51, KEY_UP = 0x52,
+  KEY_ENTER = 0x28, KEY_BACKSPACE = 0x2A, KEY_ESC = 0x29,
 };
 
 // TV remote keys (HID Consumer usages), as commercial BLE TV remotes send them.
@@ -194,6 +225,7 @@ static BLEHIDDevice   *hidDev   = nullptr;
 static BLECharacteristic *hidMouse = nullptr;   // input report ID 1
 static BLECharacteristic *hidPad   = nullptr;   // input report ID 2
 static BLECharacteristic *hidCons  = nullptr;   // input report ID 3 (consumer / remote)
+static BLECharacteristic *hidKbd   = nullptr;   // input report ID 4 (keyboard)
 static volatile bool bleConnected = false;
 static volatile bool bleRestartAdv = false;
 
@@ -216,6 +248,7 @@ static void bleInit() {
   hidMouse = hidDev->inputReport(1);
   hidPad   = hidDev->inputReport(2);
   hidCons  = hidDev->inputReport(3);
+  hidKbd   = hidDev->inputReport(4);
   hidDev->manufacturer()->setValue("Milo");
   hidDev->pnp(0x02, 0xE502, 0xA111, 0x0210);      // USB vendor source, arbitrary IDs
   hidDev->hidInfo(0x00, 0x01);                     // not localized, remote-wake capable
@@ -262,6 +295,17 @@ static void hidTapConsumer(uint16_t usage) {
   hidSendConsumer(usage);
   delay(12);
   hidSendConsumer(RC_NONE);
+}
+// Keyboard: press one key then release it (a full key press).
+static void hidTapKey(uint8_t key) {
+  if (!bleConnected || !hidKbd) return;
+  uint8_t r[8] = { 0, 0, key, 0, 0, 0, 0, 0 };
+  hidKbd->setValue(r, sizeof(r));
+  hidKbd->notify();
+  delay(12);
+  memset(r, 0, sizeof(r));
+  hidKbd->setValue(r, sizeof(r));
+  hidKbd->notify();
 }
 
 // ---------- Wi-Fi hotspot + UDP (fallback when the TV has no Bluetooth) ----------
@@ -690,31 +734,50 @@ static void airMouse(float gx, float gy, float gz, float roll, float pitch, int8
   *outX = (int8_t)dxp; *outY = (int8_t)dyp;
 }
 
-// ---------- Air-mouse + clicks, driven by the BOOT button ----------
-// The sensor moves the TV cursor (air-mouse) all the time. The S3 board's BOOT
-// button (GPIO0) is the one button: tap = left click, hold = right click. A
-// gamepad is sent too, so the Milo web app's tilt games still work.
+// ---------- TV remote: tilt moves the selection, BOOT = OK/Back/Home ----------
+// Like a D-pad remote: tilt steps the TV's item selection (arrow keys, with
+// auto-repeat while held), and the S3 board's BOOT button (GPIO0) is OK (tap),
+// Back (short hold) and Home (long hold). A gamepad is still sent so the Milo
+// web app's tilt games work. No free mouse cursor.
 #define BOOT_BTN 0
 static int8_t lastPadX = 0, lastPadY = 0;
 
-// BOOT button: tap (<500 ms) = left click, hold (>=500 ms) = right click.
+// Tilt past the edge -> one arrow key, repeating while held.
+static int      navKey = 0;
+static uint32_t navNext = 0;
+static void navFromTilt(int8_t px, int8_t py) {
+  const int TH = 70;   // ~55% of full tilt before a step fires
+  int key = 0;
+  if (abs(px) > TH || abs(py) > TH) {
+    if (abs(px) >= abs(py)) key = (px > 0) ? KEY_RIGHT : KEY_LEFT;
+    else                    key = (py > 0) ? KEY_DOWN  : KEY_UP;
+  }
+  uint32_t now = millis();
+  if (key == 0) { navKey = 0; return; }
+  if (key != navKey) { navKey = key; navNext = now + 450; hidTapKey((uint8_t)key); }
+  else if (now >= navNext) { navNext = now + 300; hidTapKey((uint8_t)key); }
+}
+
+// BOOT button: tap (<500 ms) = OK; short hold (0.5-1.5 s) = Back;
+// long hold (>=1.5 s) = Home.
 static bool     btnDown = false;
 static uint32_t btnT0 = 0;
 static bool     btnLong = false;
-static void mouseClick(uint8_t button) {
-  hidSendMouse(button, 0, 0, 0);
-  delay(12);
-  hidSendMouse(0x00, 0, 0, 0);
-}
 static void pollButton() {
   bool down = digitalRead(BOOT_BTN) == LOW;
   uint32_t now = millis();
   if (down && !btnDown) { btnDown = true; btnT0 = now; btnLong = false; }
   else if (down && btnDown) {
-    if (!btnLong && now - btnT0 >= 500) { btnLong = true; mouseClick(0x02); }  // right click
+    if (!btnLong && now - btnT0 >= 1500) {   // long hold: Home (once)
+      btnLong = true;
+      hidTapConsumer(RC_HOME);
+    }
   } else if (!down && btnDown) {
     btnDown = false;
-    if (!btnLong) mouseClick(0x01);   // left click
+    uint32_t held = now - btnT0;
+    if (btnLong) { /* Home already sent */ }
+    else if (held >= 500) { hidTapKey(KEY_BACKSPACE); hidTapConsumer(RC_BACK); }  // Back
+    else { hidTapKey(KEY_ENTER); }                                               // OK
   }
 }
 
@@ -813,15 +876,14 @@ void loop() {
   if (++outCounter < OUTPUT_DIV) return;
   outCounter = 0;
 
-  // Air-mouse moves the TV cursor; the BOOT button clicks. A gamepad (tilt
-  // stick) is also sent so the Milo web app's games still work. One pairing.
+  // Tilt steps the selection with arrow keys (item-by-item, not a free cursor);
+  // the BOOT button is OK/Back/Home. A gamepad is also sent so the Milo web
+  // app's tilt games still work. One Bluetooth pairing.
   if (bleConnected) {
-    int8_t mx, my;
-    airMouse(gx, gy, gz, roll, pitch, &mx, &my);
-    if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
     int8_t px, py;
     tiltToStick(roll, pitch, &px, &py);
     lastPadX = px; lastPadY = py;
+    navFromTilt(px, py);
     hidSendPad(0, px, py);
   }
 
