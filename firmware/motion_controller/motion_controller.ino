@@ -160,12 +160,40 @@ static const uint8_t HID_REPORT_MAP[] = {
   0x75, 0x08,        //   Report Size (8)
   0x95, 0x02,        //   Report Count (2)
   0x81, 0x02,        //   Input (Data,Var,Abs) - X,Y
+  0xC0,              // End Collection
+  // ----- Consumer control (Report ID 3): one 16-bit usage = a TV remote key -----
+  0x05, 0x0C,        // Usage Page (Consumer)
+  0x09, 0x01,        // Usage (Consumer Control)
+  0xA1, 0x01,        // Collection (Application)
+  0x85, 0x03,        //   Report ID (3)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x26, 0xFF, 0x03,  //   Logical Maximum (0x3FF)
+  0x19, 0x00,        //   Usage Minimum (0)
+  0x2A, 0xFF, 0x03,  //   Usage Maximum (0x3FF)
+  0x75, 0x10,        //   Report Size (16)
+  0x95, 0x01,        //   Report Count (1)
+  0x81, 0x00,        //   Input (Data,Array) - one usage code
   0xC0               // End Collection
+};
+
+// TV remote keys (HID Consumer usages), as commercial BLE TV remotes send them.
+enum {
+  RC_NONE  = 0x000,
+  RC_OK    = 0x041,  // Menu Pick (center/OK)
+  RC_UP    = 0x042,  // Menu Up
+  RC_DOWN  = 0x043,  // Menu Down
+  RC_LEFT  = 0x044,  // Menu Left
+  RC_RIGHT = 0x045,  // Menu Right
+  RC_HOME  = 0x223,  // AC Home
+  RC_BACK  = 0x224,  // AC Back
+  RC_VOLUP = 0x0E9,  // Volume Increment
+  RC_VOLDN = 0x0EA,  // Volume Decrement
 };
 
 static BLEHIDDevice   *hidDev   = nullptr;
 static BLECharacteristic *hidMouse = nullptr;   // input report ID 1
 static BLECharacteristic *hidPad   = nullptr;   // input report ID 2
+static BLECharacteristic *hidCons  = nullptr;   // input report ID 3 (consumer / remote)
 static volatile bool bleConnected = false;
 static volatile bool bleRestartAdv = false;
 
@@ -187,6 +215,7 @@ static void bleInit() {
   hidDev = new BLEHIDDevice(server);
   hidMouse = hidDev->inputReport(1);
   hidPad   = hidDev->inputReport(2);
+  hidCons  = hidDev->inputReport(3);
   hidDev->manufacturer()->setValue("Milo");
   hidDev->pnp(0x02, 0xE502, 0xA111, 0x0210);      // USB vendor source, arbitrary IDs
   hidDev->hidInfo(0x00, 0x01);                     // not localized, remote-wake capable
@@ -220,6 +249,19 @@ static void hidSendPad(uint8_t buttons, int8_t x, int8_t y) {
   uint8_t r[3] = { buttons, (uint8_t)x, (uint8_t)y };
   hidPad->setValue(r, sizeof(r));
   hidPad->notify();
+}
+// Consumer (remote) key: send the usage, caller sends RC_NONE to release.
+static void hidSendConsumer(uint16_t usage) {
+  if (!bleConnected || !hidCons) return;
+  uint8_t r[2] = { (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8) };
+  hidCons->setValue(r, sizeof(r));
+  hidCons->notify();
+}
+// Press then release a remote key (a full click).
+static void hidTapConsumer(uint16_t usage) {
+  hidSendConsumer(usage);
+  delay(12);
+  hidSendConsumer(RC_NONE);
 }
 
 // ---------- Wi-Fi hotspot + UDP (fallback when the TV has no Bluetooth) ----------
@@ -648,8 +690,63 @@ static void airMouse(float gx, float gy, float gz, float roll, float pitch, int8
   *outX = (int8_t)dxp; *outY = (int8_t)dyp;
 }
 
+// ---------- TV remote vs game mode, driven by tilt + the BOOT button ----------
+// The sensor has no keys of its own, so on the S3 test board the BOOT button
+// (GPIO0) is the one button: tap = OK, medium hold = Back, long hold = switch
+// mode. In REMOTE mode tilt steps the TV menu (arrows); in GAME mode tilt is the
+// gamepad stick. Default REMOTE, so the controller drives the whole TV UI.
+#define BOOT_BTN 0
+enum { MODE_REMOTE = 0, MODE_GAME = 1 };
+static int   gMode = MODE_REMOTE;
+static int8_t lastPadX = 0, lastPadY = 0;
+
+// Tilt -> one menu step, with auto-repeat while held past the edge.
+static int      navDir = 0;
+static uint32_t navNext = 0;
+static void navFromTilt(int8_t px, int8_t py) {
+  const int TH = 70;   // ~55% of full tilt before a step fires
+  int dir = 0;
+  if (abs(px) > TH || abs(py) > TH) {
+    if (abs(px) >= abs(py)) dir = (px > 0) ? RC_RIGHT : RC_LEFT;
+    else                    dir = (py > 0) ? RC_DOWN  : RC_UP;
+  }
+  uint32_t now = millis();
+  if (dir == 0) { navDir = 0; return; }
+  if (dir != navDir) { navDir = dir; navNext = now + 450; hidTapConsumer((uint16_t)dir); }
+  else if (now >= navNext) { navNext = now + 300; hidTapConsumer((uint16_t)dir); }
+}
+
+// BOOT button: tap (<500 ms) = OK / gamepad A; medium hold = Back (remote);
+// long hold (>=1.5 s) = toggle mode.
+static bool     btnDown = false;
+static uint32_t btnT0 = 0;
+static bool     btnLong = false;
+static void pollButton() {
+  bool down = digitalRead(BOOT_BTN) == LOW;
+  uint32_t now = millis();
+  if (down && !btnDown) { btnDown = true; btnT0 = now; btnLong = false; }
+  else if (down && btnDown) {
+    if (!btnLong && now - btnT0 >= 1500) {
+      btnLong = true;
+      gMode = (gMode == MODE_REMOTE) ? MODE_GAME : MODE_REMOTE;
+      navDir = 0;
+      Serial.printf("{\"mode\":\"%s\"}\n", gMode == MODE_REMOTE ? "remote" : "game");
+    }
+  } else if (!down && btnDown) {
+    btnDown = false;
+    uint32_t held = now - btnT0;
+    if (btnLong) { /* mode already toggled */ }
+    else if (held >= 500) { if (gMode == MODE_REMOTE) hidTapConsumer(RC_BACK); }
+    else {
+      if (gMode == MODE_REMOTE) hidTapConsumer(RC_OK);
+      else { hidSendPad(0x01, lastPadX, lastPadY); delay(12); hidSendPad(0x00, lastPadX, lastPadY); }
+    }
+  }
+}
+
 void setup() {
   pinMode(LED_PIN, OUTPUT);
+  pinMode(BOOT_BTN, INPUT_PULLUP);
   digitalWrite(LED_PIN, LOW);
   Serial.begin(BAUD);
   delay(200);
@@ -669,6 +766,7 @@ void setup() {
 void loop() {
   pollSerialCommands();
   blePoll();
+  pollButton();
   udpPoll();
   httpPoll();
 
@@ -741,15 +839,22 @@ void loop() {
   if (++outCounter < OUTPUT_DIV) return;
   outCounter = 0;
 
-  // The TV sees the controller over HID: tilt -> gamepad stick, air-mouse ->
-  // mouse. One Bluetooth pairing; the Milo web app reads gamepad + pointer.
+  // One Bluetooth pairing, two jobs. REMOTE mode: tilt steps the TV menu
+  // (consumer arrows) so the controller drives the whole TV UI. GAME mode: tilt
+  // is the gamepad stick + air-mouse for the Milo app. Switch with a long press
+  // of BOOT; OK/Back come from the button too.
   if (bleConnected) {
     int8_t px, py;
     tiltToStick(roll, pitch, &px, &py);
-    hidSendPad(0, px, py);
-    int8_t mx, my;
-    airMouse(gx, gy, gz, roll, pitch, &mx, &my);
-    if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
+    lastPadX = px; lastPadY = py;
+    if (gMode == MODE_GAME) {
+      hidSendPad(0, px, py);
+      int8_t mx, my;
+      airMouse(gx, gy, gz, roll, pitch, &mx, &my);
+      if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
+    } else {
+      navFromTilt(px, py);
+    }
   }
 
   float gyroMag  = sqrtf(gx * gx + gy * gy + gz * gz);
