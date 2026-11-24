@@ -796,7 +796,7 @@ static void pollButton() {
   } else if (!down && btnDown) {
     btnDown = false;
     if (!btnLong) {                           // tap = OK / click / gamepad A
-      if (gMode == MODE_AIR_MOUSE) { mouseClick(0x01); hidTapKey(KEY_ENTER); }
+      if (gMode == MODE_AIR_MOUSE) { hidTapKey(KEY_ENTER); }   // air-mouse only hovers; Enter acts
       else { hidSendPad(0x01, lastPadX, lastPadY); delay(12); hidSendPad(0x00, lastPadX, lastPadY); }
     }
   }
