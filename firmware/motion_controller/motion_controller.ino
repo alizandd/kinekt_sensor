@@ -690,57 +690,31 @@ static void airMouse(float gx, float gy, float gz, float roll, float pitch, int8
   *outX = (int8_t)dxp; *outY = (int8_t)dyp;
 }
 
-// ---------- TV remote vs game mode, driven by tilt + the BOOT button ----------
-// The sensor has no keys of its own, so on the S3 test board the BOOT button
-// (GPIO0) is the one button: tap = OK, medium hold = Back, long hold = switch
-// mode. In REMOTE mode tilt steps the TV menu (arrows); in GAME mode tilt is the
-// gamepad stick. Default REMOTE, so the controller drives the whole TV UI.
+// ---------- Air-mouse + clicks, driven by the BOOT button ----------
+// The sensor moves the TV cursor (air-mouse) all the time. The S3 board's BOOT
+// button (GPIO0) is the one button: tap = left click, hold = right click. A
+// gamepad is sent too, so the Milo web app's tilt games still work.
 #define BOOT_BTN 0
-enum { MODE_REMOTE = 0, MODE_GAME = 1 };
-static int   gMode = MODE_REMOTE;
 static int8_t lastPadX = 0, lastPadY = 0;
 
-// Tilt -> one menu step, with auto-repeat while held past the edge.
-static int      navDir = 0;
-static uint32_t navNext = 0;
-static void navFromTilt(int8_t px, int8_t py) {
-  const int TH = 70;   // ~55% of full tilt before a step fires
-  int dir = 0;
-  if (abs(px) > TH || abs(py) > TH) {
-    if (abs(px) >= abs(py)) dir = (px > 0) ? RC_RIGHT : RC_LEFT;
-    else                    dir = (py > 0) ? RC_DOWN  : RC_UP;
-  }
-  uint32_t now = millis();
-  if (dir == 0) { navDir = 0; return; }
-  if (dir != navDir) { navDir = dir; navNext = now + 450; hidTapConsumer((uint16_t)dir); }
-  else if (now >= navNext) { navNext = now + 300; hidTapConsumer((uint16_t)dir); }
-}
-
-// BOOT button: tap (<500 ms) = OK / gamepad A; medium hold = Back (remote);
-// long hold (>=1.5 s) = toggle mode.
+// BOOT button: tap (<500 ms) = left click, hold (>=500 ms) = right click.
 static bool     btnDown = false;
 static uint32_t btnT0 = 0;
 static bool     btnLong = false;
+static void mouseClick(uint8_t button) {
+  hidSendMouse(button, 0, 0, 0);
+  delay(12);
+  hidSendMouse(0x00, 0, 0, 0);
+}
 static void pollButton() {
   bool down = digitalRead(BOOT_BTN) == LOW;
   uint32_t now = millis();
   if (down && !btnDown) { btnDown = true; btnT0 = now; btnLong = false; }
   else if (down && btnDown) {
-    if (!btnLong && now - btnT0 >= 1500) {
-      btnLong = true;
-      gMode = (gMode == MODE_REMOTE) ? MODE_GAME : MODE_REMOTE;
-      navDir = 0;
-      Serial.printf("{\"mode\":\"%s\"}\n", gMode == MODE_REMOTE ? "remote" : "game");
-    }
+    if (!btnLong && now - btnT0 >= 500) { btnLong = true; mouseClick(0x02); }  // right click
   } else if (!down && btnDown) {
     btnDown = false;
-    uint32_t held = now - btnT0;
-    if (btnLong) { /* mode already toggled */ }
-    else if (held >= 500) { if (gMode == MODE_REMOTE) hidTapConsumer(RC_BACK); }
-    else {
-      if (gMode == MODE_REMOTE) hidTapConsumer(RC_OK);
-      else { hidSendPad(0x01, lastPadX, lastPadY); delay(12); hidSendPad(0x00, lastPadX, lastPadY); }
-    }
+    if (!btnLong) mouseClick(0x01);   // left click
   }
 }
 
@@ -839,22 +813,16 @@ void loop() {
   if (++outCounter < OUTPUT_DIV) return;
   outCounter = 0;
 
-  // One Bluetooth pairing, two jobs. REMOTE mode: tilt steps the TV menu
-  // (consumer arrows) so the controller drives the whole TV UI. GAME mode: tilt
-  // is the gamepad stick + air-mouse for the Milo app. Switch with a long press
-  // of BOOT; OK/Back come from the button too.
+  // Air-mouse moves the TV cursor; the BOOT button clicks. A gamepad (tilt
+  // stick) is also sent so the Milo web app's games still work. One pairing.
   if (bleConnected) {
+    int8_t mx, my;
+    airMouse(gx, gy, gz, roll, pitch, &mx, &my);
+    if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
     int8_t px, py;
     tiltToStick(roll, pitch, &px, &py);
     lastPadX = px; lastPadY = py;
-    if (gMode == MODE_GAME) {
-      hidSendPad(0, px, py);
-      int8_t mx, my;
-      airMouse(gx, gy, gz, roll, pitch, &mx, &my);
-      if (mx != 0 || my != 0) hidSendMouse(0, mx, my, 0);
-    } else {
-      navFromTilt(px, py);
-    }
+    hidSendPad(0, px, py);
   }
 
   float gyroMag  = sqrtf(gx * gx + gy * gy + gz * gz);
