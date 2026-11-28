@@ -3,6 +3,7 @@ import com.milo.motion.AirMouse;
 import com.milo.motion.MotionProcessor;
 import com.milo.motion.Notes;
 import com.milo.motion.Packet;
+import com.milo.motion.PitchTracker;
 import com.milo.motion.SteeringWheel;
 import com.milo.motion.VoiceLevel;
 import com.milo.motion.World;
@@ -343,6 +344,27 @@ public class MotionTest {
         check("steering: not set up -> 0", new SteeringWheel().angleDeg(new double[]{0, 0, 1}) == 0);
     }
 
+    static void pitchTrackerTests() {
+        // the user's real hum, window by window (Milo X recording): ~122 Hz, clarity 0.17-0.56
+        PitchTracker t = new PitchTracker();
+        check("tracker clear window at once", near(t.update(121.8, 0.10, true), 121.8, 1e-9));
+        t.reset();
+        check("tracker unclear first window waits", t.update(121.9, 0.32, true) == 0);
+        check("tracker unclear but agreeing is accepted", near(t.update(123.7, 0.45, true), 123.7, 1e-9));
+        check("tracker keeps going", near(t.update(121.8, 0.56, true), 121.8, 1e-9));
+        check("tracker one miss keeps the note", near(t.update(0, 1.0, true), 121.8, 1e-9));
+        check("tracker two misses end it", t.update(0, 1.0, true) == 0);
+        // room noise from the same recording: candidates that never agree
+        PitchTracker n = new PitchTracker();
+        double[][] noise = {{130.7, .78}, {206.8, .25}, {72.9, .45}, {159.2, .39}, {142.1, .64}, {151.7, .44},
+                {163.3, .78}, {282.9, .54}, {258.8, .28}, {73.4, .72}, {170.4, .55}, {193.2, .53}, {189.4, .86}};
+        int got = 0;
+        for (double[] w : noise) if (n.update(w[0], w[1], true) > 0) got++;
+        check("tracker ignores room noise", got == 0);
+        PitchTracker q = new PitchTracker();
+        check("tracker needs loudness", q.update(122, 0.05, false) == 0);
+    }
+
     static void notesTests() {
         check("notes A4 = 69", near(Notes.midi(440), 69, 1e-9));
         check("notes C4 = 261.63", near(Notes.hz(60), 261.6256, 1e-3));
@@ -505,6 +527,7 @@ public class MotionTest {
         steeringTests();
         voiceTests();
         notesTests();
+        pitchTrackerTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

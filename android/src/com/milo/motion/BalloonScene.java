@@ -62,7 +62,7 @@ public final class BalloonScene implements Scene {
 
     @Override public void onSample(Packet p, double t, AccelTools.LinearAccel la) { }
 
-    @Override public void onMic(double rmsMv, double ppMv, double hz, double t) {
+    @Override public void onMic(double rmsMv, double ppMv, double hz, double aper, double t) {
         double dt = lastMicT < 0 || t - lastMicT > 0.5 ? 0.04 : t - lastMicT;
         lastMicT = t;
         double lv = voice.update(rmsMv, dt);

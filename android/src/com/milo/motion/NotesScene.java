@@ -24,6 +24,7 @@ public final class NotesScene implements Scene {
     private final SharedPreferences prefs;
     private final TonePlayer tone = new TonePlayer();
     private final VoiceLevel voice = new VoiceLevel();
+    private final PitchTracker tracker = new PitchTracker();
     private final Random rng = new Random();
     private int state = READY, target = 0, stars = 0, best;
     private double stateT = 0, lastUpdate = -10, lastMicT = -10, hold = 0, cents = Double.NaN;
@@ -56,12 +57,12 @@ public final class NotesScene implements Scene {
 
     @Override public void onSample(Packet p, double t, AccelTools.LinearAccel la) { }
 
-    @Override public void onMic(double rmsMv, double ppMv, double hz, double t) {
+    @Override public void onMic(double rmsMv, double ppMv, double hz, double aper, double t) {
         double dt = lastMicT < 0 || t - lastMicT > 0.5 ? 0.04 : t - lastMicT;
         lastMicT = t;
         double lv = voice.update(rmsMv, dt);
-        heardHz = hz > 0 && lv > 0.12 ? hz : 0;                      // a note, and louder than the room
-        if (state != SING || t < listenFrom) return;
+        if (state != SING || t < listenFrom) { tracker.reset(); heardHz = 0; return; }   // not while the TV plays
+        heardHz = tracker.update(hz, aper, lv > 0.12);              // steady pitch, louder than the room
         if (heardHz > 0) {
             double c = Notes.centsFromClass(heardHz, Notes.SCALE[target]);
             cents = Double.isNaN(cents) ? c : cents + (c - cents) * 0.4;  // steadier needle
@@ -140,7 +141,7 @@ public final class NotesScene implements Scene {
         int col = Gfx.WHITE;
         if (state == LISTEN) { en = "Listen..."; fa = "گوش کن..."; col = Gfx.BLUE; }
         else if (state == GOOD) { en = "Well done!"; fa = "آفرین!"; col = Gfx.GREEN; }
-        else if (heardHz <= 0) { en = "Now sing it (hum or \"laaa\")"; fa = "حالا بخوان!"; }
+        else if (heardHz <= 0) { en = "Now sing it, close to Milo X"; fa = "حالا بخوان، Milo X را نزدیک دهانت بگیر"; }
         else if (cents < -tolerance()) { en = "A bit higher  ↑"; fa = "کمی بالاتر"; col = Gfx.YELLOW; }
         else if (cents > tolerance()) { en = "A bit lower  ↓"; fa = "کمی پایین‌تر"; col = Gfx.YELLOW; }
         else { en = "Yes! Hold it..."; fa = "همین! نگهش دار..."; col = Gfx.GREEN; }

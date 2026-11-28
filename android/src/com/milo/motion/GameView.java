@@ -190,7 +190,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         Link ml = ble.micLink();                          // Milo X microphone (voice game)
         if (ml.micCount != micSeen) {
             micSeen = ml.micCount;
-            if (screen > STARS) scenes[screen].onMic(ml.micRms, ml.micPp, ml.micHz, ml.micT);
+            if (screen > STARS) scenes[screen].onMic(ml.micRms, ml.micPp, ml.micHz, ml.micAper, ml.micT);
         }
         if (screen > STARS) scenes[screen].update(now, dt);
         String bs = ble.state;

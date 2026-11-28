@@ -35,7 +35,7 @@ public abstract class Link {
     public volatile String deviceName = "-";
     /** Milo X microphone, 40 ms windows (EVENT 0x04): RMS and peak-to-peak of the sound in mV,
      *  pitch in Hz (0 = no clear note; firmware with pitch only). */
-    public volatile double micRms = -1, micPp = 0, micHz = 0, micT = 0;
+    public volatile double micRms = -1, micPp = 0, micHz = 0, micAper = 1, micT = 0;
     public volatile int micCount = 0;
     protected volatile double lastDataT = 0;
     private int lastSeq = -1;
@@ -96,6 +96,7 @@ public abstract class Link {
             micRms = Packet.u16(v, 1);
             micPp = Packet.u16(v, 3);
             micHz = v.length >= 7 ? Packet.u16(v, 5) / 10.0 : 0;
+            micAper = v.length >= 8 ? (v[7] & 0xFF) / 255.0 : (micHz > 0 ? 0 : 1);   // 7-byte firmware: only clear notes
             micT = t;
             micCount++;
         } else if (v != null && v.length >= 4 && v[0] == Packet.EV_STATUS && v[3] == 0) {
