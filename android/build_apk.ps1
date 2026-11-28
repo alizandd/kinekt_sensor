@@ -24,7 +24,7 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force "$out\res", "$out\gen", "$out\classes", "$out\test-classes", "$out\dex" | Out-Null
 
 Write-Host "== 1. Unit tests (plain Java)"
-$logic = @("MotionProcessor.java", "Packet.java", "World.java", "AirMouse.java", "AccelTools.java", "SteeringWheel.java", "VoiceLevel.java") | ForEach-Object { Join-Path $root "src\com\milo\motion\$_" }
+$logic = @("MotionProcessor.java", "Packet.java", "World.java", "AirMouse.java", "AccelTools.java", "SteeringWheel.java", "VoiceLevel.java", "Notes.java") | ForEach-Object { Join-Path $root "src\com\milo\motion\$_" }
 Run $javac (@("-encoding", "UTF-8", "-d", "$out\test-classes") + $logic + @("$root\test\MotionTest.java"))
 Run $java @("-cp", "$out\test-classes", "MotionTest")
 

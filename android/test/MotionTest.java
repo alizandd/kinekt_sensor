@@ -1,6 +1,7 @@
 import com.milo.motion.AccelTools;
 import com.milo.motion.AirMouse;
 import com.milo.motion.MotionProcessor;
+import com.milo.motion.Notes;
 import com.milo.motion.Packet;
 import com.milo.motion.SteeringWheel;
 import com.milo.motion.VoiceLevel;
@@ -342,6 +343,20 @@ public class MotionTest {
         check("steering: not set up -> 0", new SteeringWheel().angleDeg(new double[]{0, 0, 1}) == 0);
     }
 
+    static void notesTests() {
+        check("notes A4 = 69", near(Notes.midi(440), 69, 1e-9));
+        check("notes C4 = 261.63", near(Notes.hz(60), 261.6256, 1e-3));
+        check("notes A any octave", near(Notes.centsFromClass(220, 9), 0, 1e-6) && near(Notes.centsFromClass(880, 9), 0, 1e-6));
+        check("notes sharp is positive", near(Notes.centsFromClass(Notes.hz(69.3), 9), 30, 1e-6));
+        check("notes flat is negative", near(Notes.centsFromClass(Notes.hz(68.6), 9), -40, 1e-6));
+        check("notes nearest octave wins", near(Notes.centsFromClass(Notes.hz(64), 0), 400, 1e-6)
+                && near(Notes.centsFromClass(Notes.hz(67), 0), -500, 1e-6));     // G is 5 below the next C
+        check("notes no pitch", Double.isNaN(Notes.centsFromClass(0, 0)) && Notes.nearestClass(0) == -1);
+        check("notes names", Notes.nearestName(261.63).equals("C") && Notes.nearestName(277.18).equals("C#")
+                && Notes.nearestClass(493.88) == 11);
+        check("notes scale", Notes.SCALE.length == 7 && Notes.SOLFEGE_FA.length == 7 && Notes.SCALE[4] == 7);
+    }
+
     static void voiceTests() {
         VoiceLevel v = new VoiceLevel();
         double lv = 0;
@@ -489,6 +504,7 @@ public class MotionTest {
         accelTests();
         steeringTests();
         voiceTests();
+        notesTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

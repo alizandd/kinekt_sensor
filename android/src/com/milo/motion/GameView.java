@@ -37,16 +37,17 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     final World world = new World(W, H, System.nanoTime());
 
     // screens
-    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5;
-    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon"};
+    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6;
+    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes"};
     private static final String[] GAMES_INFO = {"Move your hand: air mouse, collect stars",
             "Live accelerometer, gyro and attitude (test)", "Punch or shake as hard as you can (g)",
             "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic",
-            "Blow or sing: louder flies higher (mic)"};
+            "Blow or sing: louder flies higher (mic)",
+            "Hear a note, sing it back: learn Do Re Mi (mic)"};
     private int screen = HOME, homeSel = 0;
     private final Gfx gfx = new Gfx();
     private final AccelTools.LinearAccel la = new AccelTools.LinearAccel();
-    private final Scene[] scenes = new Scene[6];
+    private final Scene[] scenes = new Scene[7];
     private int micSeen = -1;
 
     private boolean airMode = true;
@@ -110,6 +111,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         scenes[JUMP] = new JumpScene(prefs);
         scenes[RACER] = new CarScene(prefs);
         scenes[BALLOON] = new BalloonScene(prefs);
+        scenes[NOTES] = new NotesScene(prefs);
         homeSel = Math.max(0, Math.min(GAMES.length - 1, prefs.getInt("lastGame", 0)));
     }
 
@@ -188,7 +190,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         Link ml = ble.micLink();                          // Milo X microphone (voice game)
         if (ml.micCount != micSeen) {
             micSeen = ml.micCount;
-            if (screen > STARS) scenes[screen].onMic(ml.micRms, ml.micPp, ml.micT);
+            if (screen > STARS) scenes[screen].onMic(ml.micRms, ml.micPp, ml.micHz, ml.micT);
         }
         if (screen > STARS) scenes[screen].update(now, dt);
         String bs = ble.state;
@@ -566,9 +568,9 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         textFa(c, "یک بازی انتخاب کن", W / 2, 260, 40, Gfx.MUTED);   // یک بازی انتخاب کن
         int n = GAMES.length;
         float gap = 24, cw = Math.min(330, (W - 80 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
-        float nameSize = cw < 320 ? 38 : 46;
+        float nameSize = cw < 260 ? 34 : cw < 320 ? 38 : 46;
         int[] colors = {Color.rgb(244, 201, 93), Color.rgb(110, 170, 255), Color.rgb(255, 123, 114), Color.rgb(95, 211, 141),
-                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84)};
+                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255)};
         for (int i = 0; i < GAMES.length; i++) {
             float x = x0 + i * (cw + gap);
             boolean sel = i == homeSel;
@@ -582,6 +584,9 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                 p.setStyle(Paint.Style.FILL);
             }
             float cx = x + cw / 2, iy = y0 + 150;
+            float iconK = Math.min(1f, cw / 330f);         // icons were drawn for 330 px cards
+            c.save();
+            c.scale(iconK, iconK, cx, iy);
             switch (i) {                                   // simple icons
                 case STARS:
                     gfx.drawCat(c, cx - 50, iy + 10, 2.2f);
@@ -603,6 +608,14 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     gfx.panel(c, cx + 50, iy + 10, cx + 110, iy + 80, Color.rgb(130, 120, 110), 12);
                     p.setColor(Color.rgb(90, 140, 90));
                     c.drawRect(x + 30, iy + 80, x + cw - 30, iy + 88, p);
+                    break;
+                case NOTES:                                // three piano keys and a note
+                    for (int k = -1; k <= 1; k++)
+                        gfx.panel(c, cx - 45 + k * 92, iy - 70, cx + 45 + k * 92, iy + 80,
+                                k == 0 ? colors[i] : Color.rgb(236, 240, 246), 10);
+                    gfx.panel(c, cx - 70, iy - 70, cx - 22, iy + 10, Color.rgb(28, 34, 48), 6);
+                    gfx.panel(c, cx + 22, iy - 70, cx + 70, iy + 10, Color.rgb(28, 34, 48), 6);
+                    text(c, "♫", cx, iy - 90, 70, colors[i], Paint.Align.CENTER, true);
                     break;
                 case BALLOON:                              // hot-air balloon with Milo
                     p.setColor(colors[i]);
@@ -626,19 +639,31 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     p.setStyle(Paint.Style.FILL);
                     break;
             }
+            c.restore();
             text(c, GAMES[i], cx, y0 + 330, nameSize, sel ? colors[i] : Color.WHITE, Paint.Align.CENTER, true);
             p.setTypeface(Typeface.DEFAULT);
             p.setTextSize(24);
             p.setColor(Gfx.MUTED);
             p.setTextAlign(Paint.Align.CENTER);
-            String info = GAMES_INFO[i];
-            int cut = info.length() > 22 ? info.lastIndexOf(' ', 22) : -1;
-            if (cut > 0) {
-                c.drawText(info.substring(0, cut), cx, y0 + 390, p);
-                c.drawText(info.substring(cut + 1), cx, y0 + 425, p);
-            } else {
-                c.drawText(info, cx, y0 + 390, p);
+            // word-wrap the description to the card (up to 3 lines)
+            String[] words = GAMES_INFO[i].split(" ");
+            StringBuilder line = new StringBuilder();
+            float ly = y0 + 390, maxW = cw - 24;
+            int lines = 0;
+            for (String w : words) {
+                String tryLine = line.length() == 0 ? w : line + " " + w;
+                if (p.measureText(tryLine) > maxW && line.length() > 0 && lines < 2) {
+                    c.drawText(line.toString(), cx, ly, p);
+                    ly += 35;
+                    lines++;
+                    line.setLength(0);
+                    line.append(w);
+                } else {
+                    line.setLength(0);
+                    line.append(tryLine);
+                }
             }
+            if (line.length() > 0) c.drawText(line.toString(), cx, ly, p);
         }
         text(c, "Remote: Left/Right choose   OK start   BACK exit", W / 2, H - 70, 30, Gfx.MUTED, Paint.Align.CENTER, false);
     }
