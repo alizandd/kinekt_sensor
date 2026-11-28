@@ -33,6 +33,9 @@ public abstract class Link {
     public volatile double rttMs = -1;
     public volatile int packets = 0, invalid = 0, gaps = 0, reconnects = 0;
     public volatile String deviceName = "-";
+    /** Milo X microphone, 40 ms windows (EVENT 0x04): RMS and peak-to-peak of the sound in mV. */
+    public volatile double micRms = -1, micPp = 0, micT = 0;
+    public volatile int micCount = 0;
     protected volatile double lastDataT = 0;
     private int lastSeq = -1;
     private long pingId = 0;
@@ -88,6 +91,11 @@ public abstract class Link {
                     rttMs = rttMs < 0 ? ms : 0.8 * rttMs + 0.2 * ms;
                 }
             }
+        } else if (v != null && v.length >= 5 && v[0] == Packet.EV_MIC) {
+            micRms = Packet.u16(v, 1);
+            micPp = Packet.u16(v, 3);
+            micT = t;
+            micCount++;
         } else if (v != null && v.length >= 4 && v[0] == Packet.EV_STATUS && v[3] == 0) {
             setState(SENSOR_ERROR, "MPU6050 not found - check wiring");
         } else if (v != null && v.length >= 2 && v[0] == Packet.EV_ERR) {

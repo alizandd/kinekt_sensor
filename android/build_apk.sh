@@ -28,7 +28,7 @@ mkdir -p "$out/res" "$out/gen" "$out/classes" "$out/test-classes" "$out/dex"
 
 echo "== 1. Unit tests (plain Java)"
 logic=()
-for f in MotionProcessor Packet World AirMouse AccelTools SteeringWheel; do logic+=("$root/src/com/milo/motion/$f.java"); done
+for f in MotionProcessor Packet World AirMouse AccelTools SteeringWheel VoiceLevel; do logic+=("$root/src/com/milo/motion/$f.java"); done
 javac -encoding UTF-8 -d "$out/test-classes" "${logic[@]}" "$root/test/MotionTest.java"
 java -cp "$out/test-classes" MotionTest
 

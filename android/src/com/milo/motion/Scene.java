@@ -11,6 +11,9 @@ public interface Scene {
 
     void draw(Canvas c, double now, Gfx g);
 
+    /** Microphone reading (Milo X, every 40 ms): RMS and peak-to-peak of the sound in mV, t = receive time. */
+    default void onMic(double rmsMv, double ppMv, double t) { }
+
     /** Remote OK button. */
     void onOk(double now);
 

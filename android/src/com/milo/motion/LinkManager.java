@@ -37,6 +37,12 @@ public final class LinkManager extends Link {
 
     public int mode() { return mode; }
 
+    /** The link whose microphone readings count (the active one, else Bluetooth). */
+    public Link micLink() {
+        Link a = active;
+        return a != null ? a : ble;
+    }
+
     public void setMode(int m) {
         mode = m;
         prefs.edit().putInt("linkMode", m).apply();

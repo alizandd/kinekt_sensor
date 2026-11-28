@@ -42,7 +42,7 @@ public final class Packet {
         return p;
     }
 
-    public static final int EV_PONG = 1, EV_STATUS = 2, EV_ERR = 3;
+    public static final int EV_PONG = 1, EV_STATUS = 2, EV_ERR = 3, EV_MIC = 4;   // EV_MIC: Milo X microphone, u16 rms mV, u16 pp mV
 
     /** Pong id, or -1 if not a pong packet. */
     public static long pongId(byte[] b) {

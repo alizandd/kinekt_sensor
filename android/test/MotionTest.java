@@ -3,6 +3,7 @@ import com.milo.motion.AirMouse;
 import com.milo.motion.MotionProcessor;
 import com.milo.motion.Packet;
 import com.milo.motion.SteeringWheel;
+import com.milo.motion.VoiceLevel;
 import com.milo.motion.World;
 
 import java.util.ArrayList;
@@ -341,6 +342,28 @@ public class MotionTest {
         check("steering: not set up -> 0", new SteeringWheel().angleDeg(new double[]{0, 0, 1}) == 0);
     }
 
+    static void voiceTests() {
+        VoiceLevel v = new VoiceLevel();
+        double lv = 0;
+        for (int i = 0; i < 100; i++) lv = v.update(50 + (i % 3), 0.04);       // quiet room ~50 mV
+        check("voice quiet is ~0", lv < 0.05);
+        check("voice floor learned", near(v.floor, 50, 3));
+        for (int i = 0; i < 10; i++) lv = v.update(400, 0.04);                   // a shout
+        check("voice loud pushes", lv > 1.0);
+        for (int i = 0; i < 25; i++) v.update(400, 0.04);                        // 1 s of shouting
+        check("voice shout does not lift the floor much", v.floor < 60);
+        lv = v.update(50, 0.04);
+        check("voice back to quiet", lv < 0.05);
+        double mid = 0;
+        for (int i = 0; i < 5; i++) mid = v.update(220, 0.04);                   // half as loud
+        check("voice half loud is in between", mid > 0.3 && mid < 1.0);
+        VoiceLevel w = new VoiceLevel();
+        for (int i = 0; i < 50; i++) w.update(80, 0.04);
+        for (int i = 0; i < 50; i++) w.update(30, 0.04);                         // the room got quieter
+        check("voice floor follows down fast", w.floor < 35);
+        check("voice ignores bad input", w.update(-1, 0.04) == w.level && w.update(Double.NaN, 0.04) == w.level);
+    }
+
     public static void main(String[] a) {
         // wrap
         check("wrap 190", near(MotionProcessor.wrap180(190), -170, 1e-9));
@@ -465,6 +488,7 @@ public class MotionTest {
         airMouseTests();
         accelTests();
         steeringTests();
+        voiceTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

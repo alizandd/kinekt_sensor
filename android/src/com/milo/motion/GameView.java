@@ -37,15 +37,17 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     final World world = new World(W, H, System.nanoTime());
 
     // screens
-    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4;
-    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer"};
+    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5;
+    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon"};
     private static final String[] GAMES_INFO = {"Move your hand: air mouse, collect stars",
             "Live accelerometer, gyro and attitude (test)", "Punch or shake as hard as you can (g)",
-            "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic"};
+            "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic",
+            "Blow or sing: louder flies higher (mic)"};
     private int screen = HOME, homeSel = 0;
     private final Gfx gfx = new Gfx();
     private final AccelTools.LinearAccel la = new AccelTools.LinearAccel();
-    private final Scene[] scenes = new Scene[5];
+    private final Scene[] scenes = new Scene[6];
+    private int micSeen = -1;
 
     private boolean airMode = true;
     private AirMouse.Setup setup = null;     // non-null while the direction setup runs
@@ -107,6 +109,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         scenes[PUNCH] = new PunchScene(prefs);
         scenes[JUMP] = new JumpScene(prefs);
         scenes[RACER] = new CarScene(prefs);
+        scenes[BALLOON] = new BalloonScene(prefs);
         homeSel = Math.max(0, Math.min(GAMES.length - 1, prefs.getInt("lastGame", 0)));
     }
 
@@ -182,6 +185,11 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         wasStreaming = streaming;
         // the air-mouse direction setup is only needed (and shown) in Milo Stars
         if (streaming && screen == STARS && airMode && !air.isSetUp() && setup == null) startSetup();
+        Link ml = ble.micLink();                          // Milo X microphone (voice game)
+        if (ml.micCount != micSeen) {
+            micSeen = ml.micCount;
+            if (screen > STARS) scenes[screen].onMic(ml.micRms, ml.micPp, ml.micT);
+        }
         if (screen > STARS) scenes[screen].update(now, dt);
         String bs = ble.state;
         if (BleClient.SCANNING.equals(bs) || BleClient.DISCONNECTED.equals(bs) || BleClient.BT_OFF.equals(bs)) needAutocal = true;
@@ -557,9 +565,10 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         text(c, "Choose a game", W / 2, 200, 64, Color.WHITE, Paint.Align.CENTER, true);
         textFa(c, "یک بازی انتخاب کن", W / 2, 260, 40, Gfx.MUTED);   // یک بازی انتخاب کن
         int n = GAMES.length;
-        float cw = 330, ch = 470, gap = 28, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
+        float gap = 24, cw = Math.min(330, (W - 80 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
+        float nameSize = cw < 320 ? 38 : 46;
         int[] colors = {Color.rgb(244, 201, 93), Color.rgb(110, 170, 255), Color.rgb(255, 123, 114), Color.rgb(95, 211, 141),
-                Color.rgb(244, 160, 70)};
+                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84)};
         for (int i = 0; i < GAMES.length; i++) {
             float x = x0 + i * (cw + gap);
             boolean sel = i == homeSel;
@@ -581,7 +590,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                 case LAB:
                     p.setColor(colors[i]);
                     p.setStrokeWidth(6);
-                    for (int k = 0; k < 14; k++)
+                    for (int k = 0; k < 13; k++)
                         c.drawLine(cx - 130 + k * 20, iy + (float) Math.sin(k * 0.9) * 50, cx - 110 + k * 20, iy + (float) Math.sin((k + 1) * 0.9) * 50, p);
                     break;
                 case PUNCH:
@@ -594,6 +603,15 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     gfx.panel(c, cx + 50, iy + 10, cx + 110, iy + 80, Color.rgb(130, 120, 110), 12);
                     p.setColor(Color.rgb(90, 140, 90));
                     c.drawRect(x + 30, iy + 80, x + cw - 30, iy + 88, p);
+                    break;
+                case BALLOON:                              // hot-air balloon with Milo
+                    p.setColor(colors[i]);
+                    c.drawCircle(cx, iy - 30, 62, p);
+                    p.setColor(Color.rgb(250, 205, 92));
+                    c.drawRect(cx - 12, iy - 88, cx + 12, iy + 28, p);
+                    gfx.panel(c, cx - 32, iy + 48, cx + 32, iy + 82, Color.rgb(150, 100, 60), 8);
+                    gfx.drawCat(c, cx, iy + 46, 0.9f);
+                    text(c, "♪", cx + 95, iy - 50, 60, colors[i], Paint.Align.CENTER, true);
                     break;
                 default:                                   // racer: car + steering wheel
                     gfx.panel(c, cx - 95, iy - 75, cx - 15, iy + 75, colors[i], 22);
@@ -608,7 +626,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     p.setStyle(Paint.Style.FILL);
                     break;
             }
-            text(c, GAMES[i], cx, y0 + 330, 46, sel ? colors[i] : Color.WHITE, Paint.Align.CENTER, true);
+            text(c, GAMES[i], cx, y0 + 330, nameSize, sel ? colors[i] : Color.WHITE, Paint.Align.CENTER, true);
             p.setTypeface(Typeface.DEFAULT);
             p.setTextSize(24);
             p.setColor(Gfx.MUTED);
