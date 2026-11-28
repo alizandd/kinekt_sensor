@@ -8,17 +8,20 @@ package com.milo.motion;
  * noise does not. So:
  *  - a clear window (aperiodicity < CLEAR) is believed at once;
  *  - an unclear one (< MAYBE) only if the previous window was within AGREE cents of it;
+ *  - nothing below MIN_HZ (the detector's edge, mains hum);
  *  - one missed window inside a held note keeps the last pitch (a crackle, not an end).
  * Plain Java, unit-tested in MotionTest.
  */
 public final class PitchTracker {
-    public static final double CLEAR = 0.15, MAYBE = 0.6, AGREE = 70;
+    // Tuned on 2258 real windows (a hum + a quiet room, Milo X): clear voice kept 10/10, hits at
+    // room level 40 -> 10. MIN_HZ: the detector's bottom edge and mains hum; no game note needs it.
+    public static final double CLEAR = 0.15, MAYBE = 0.5, AGREE = 50, MIN_HZ = 80;
     private double prevHz = 0, stableHz = 0;
     private int misses = 0;
 
     /** One window: hz = candidate (0 = none), aper = 0 clear .. 1 noise, loud = louder than the room. */
     public double update(double hz, double aper, boolean loud) {
-        boolean cand = loud && hz > 0 && aper < MAYBE;
+        boolean cand = loud && hz >= MIN_HZ && aper < MAYBE;
         double out = 0;
         if (cand) {
             boolean agrees = prevHz > 0 && Math.abs(cents(hz, prevHz)) < AGREE;

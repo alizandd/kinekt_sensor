@@ -350,10 +350,13 @@ public class MotionTest {
         check("tracker clear window at once", near(t.update(121.8, 0.10, true), 121.8, 1e-9));
         t.reset();
         check("tracker unclear first window waits", t.update(121.9, 0.32, true) == 0);
-        check("tracker unclear but agreeing is accepted", near(t.update(123.7, 0.45, true), 123.7, 1e-9));
-        check("tracker keeps going", near(t.update(121.8, 0.56, true), 121.8, 1e-9));
-        check("tracker one miss keeps the note", near(t.update(0, 1.0, true), 121.8, 1e-9));
+        check("tracker unclear but agreeing is accepted", near(t.update(122.8, 0.45, true), 122.8, 1e-9));
+        check("tracker keeps going", near(t.update(121.8, 0.42, true), 121.8, 1e-9));
+        check("tracker too unclear is bridged once", near(t.update(121.8, 0.56, true), 121.8, 1e-9));
         check("tracker two misses end it", t.update(0, 1.0, true) == 0);
+        PitchTracker lo = new PitchTracker();
+        lo.update(70, 0.05, true);
+        check("tracker ignores the 70 Hz edge (mains hum)", lo.update(71, 0.05, true) == 0);
         // room noise from the same recording: candidates that never agree
         PitchTracker n = new PitchTracker();
         double[][] noise = {{130.7, .78}, {206.8, .25}, {72.9, .45}, {159.2, .39}, {142.1, .64}, {151.7, .44},

@@ -62,7 +62,7 @@ public final class NotesScene implements Scene {
         lastMicT = t;
         double lv = voice.update(rmsMv, dt);
         if (state != SING || t < listenFrom) { tracker.reset(); heardHz = 0; return; }   // not while the TV plays
-        heardHz = tracker.update(hz, aper, lv > 0.12);              // steady pitch, louder than the room
+        heardHz = tracker.update(hz, aper, lv > 0.3);               // steady pitch, clearly louder than the room
         if (heardHz > 0) {
             double c = Notes.centsFromClass(heardHz, Notes.SCALE[target]);
             cents = Double.isNaN(cents) ? c : cents + (c - cents) * 0.4;  // steadier needle
