@@ -37,18 +37,19 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     final World world = new World(W, H, System.nanoTime());
 
     // screens
-    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6, SLICE = 7;
-    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes", "Milo Slice"};
+    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6, SLICE = 7, MELODY = 8;
+    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes", "Milo Slice", "Milo Melody"};
     private static final String[] GAMES_INFO = {"Move your hand: air mouse, collect stars",
             "Live accelerometer, gyro and attitude (test)", "Punch or shake as hard as you can (g)",
             "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic",
             "Blow or sing: louder flies higher (mic)",
             "Hear a note, sing it back: learn Do Re Mi (mic)",
-            "Swing it like a sword: slice fruit, dodge bombs"};
+            "Swing it like a sword: slice fruit, dodge bombs",
+            "Play the falling notes in a row: build the song"};
     private int screen = HOME, homeSel = 0;
     private final Gfx gfx = new Gfx();
     private final AccelTools.LinearAccel la = new AccelTools.LinearAccel();
-    private final Scene[] scenes = new Scene[8];
+    private final Scene[] scenes = new Scene[9];
     private int micSeen = -1;
 
     private boolean airMode = true;
@@ -114,6 +115,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         scenes[BALLOON] = new BalloonScene(prefs);
         scenes[NOTES] = new NotesScene(prefs);
         scenes[SLICE] = new SliceScene(prefs, air);
+        scenes[MELODY] = new MelodyScene(prefs, air);
         homeSel = Math.max(0, Math.min(GAMES.length - 1, prefs.getInt("lastGame", 0)));
     }
 
@@ -569,10 +571,10 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         text(c, "Choose a game", W / 2, 200, 64, Color.WHITE, Paint.Align.CENTER, true);
         textFa(c, "یک بازی انتخاب کن", W / 2, 260, 40, Gfx.MUTED);   // یک بازی انتخاب کن
         int n = GAMES.length;
-        float gap = 24, cw = Math.min(330, (W - 80 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
-        float nameSize = cw < 220 ? 30 : cw < 260 ? 34 : cw < 320 ? 38 : 46;
+        float gap = n > 8 ? 16 : 24, cw = Math.min(330, (W - 60 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
+        float nameSize = cw < 200 ? 28 : cw < 220 ? 30 : cw < 260 ? 34 : cw < 320 ? 38 : 46;
         int[] colors = {Color.rgb(244, 201, 93), Color.rgb(110, 170, 255), Color.rgb(255, 123, 114), Color.rgb(95, 211, 141),
-                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255), Color.rgb(120, 220, 230)};
+                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255), Color.rgb(120, 220, 230), Color.rgb(255, 150, 200)};
         for (int i = 0; i < GAMES.length; i++) {
             float x = x0 + i * (cw + gap);
             boolean sel = i == homeSel;
@@ -610,6 +612,12 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     gfx.panel(c, cx + 50, iy + 10, cx + 110, iy + 80, Color.rgb(130, 120, 110), 12);
                     p.setColor(Color.rgb(90, 140, 90));
                     c.drawRect(x + 30, iy + 80, x + cw - 30, iy + 88, p);
+                    break;
+                case MELODY:                               // four coloured note bars rising, and a note
+                    int[] lc = {Color.rgb(255, 123, 114), Color.rgb(244, 201, 93), Color.rgb(95, 211, 141), Color.rgb(110, 170, 255)};
+                    for (int k = 0; k < 4; k++)
+                        gfx.panel(c, cx - 130 + k * 66, iy + 40 - k * 32, cx - 78 + k * 66, iy + 80, lc[k], 10);
+                    text(c, "♪", cx + 95, iy - 50, 80, colors[i], Paint.Align.CENTER, true);
                     break;
                 case SLICE:                                // a cut orange and the blade's streak
                     p.setColor(Color.rgb(245, 150, 40));

@@ -5,6 +5,7 @@ import com.milo.motion.Notes;
 import com.milo.motion.Packet;
 import com.milo.motion.PitchTracker;
 import com.milo.motion.SliceMath;
+import com.milo.motion.Melody;
 import com.milo.motion.SteeringWheel;
 import com.milo.motion.VoiceLevel;
 import com.milo.motion.World;
@@ -362,6 +363,53 @@ public class MotionTest {
         check("combo bonus from 3", SliceMath.swingBonus(2) == 0 && SliceMath.swingBonus(3) == 3 && SliceMath.swingBonus(5) == 5);
     }
 
+    static void melodyTests() {
+        check("note names", Melody.parseNote("C4") == 60 && Melody.parseNote("A4") == 69 && Melody.parseNote("G3") == 55
+                && Melody.parseNote("F#4") == 66 && Melody.parseNote("C5") == 72);
+        int[] lanes = Melody.lanesFor(new int[]{60, 62, 64, 65, 67, 69, 60});
+        check("lanes low to high", lanes[0] == 0 && lanes[5] == 3 && lanes[6] == 0);
+        boolean mono = true;
+        for (int i = 1; i < 6; i++) mono &= lanes[i] >= lanes[i - 1];
+        check("lanes never go down with pitch", mono);
+        for (Melody.Song s : Melody.SONGS) {
+            boolean ok = s.midi.length == s.lane.length && s.midi.length > 10;
+            for (int i = 0; i < s.midi.length; i++) {
+                ok &= s.lane[i] >= 0 && s.lane[i] < Melody.LANES && Melody.solfege(s.midi[i]) >= 0;
+                if (i > 0) ok &= s.time(i) > s.time(i - 1);
+            }
+            boolean[] used = new boolean[Melody.LANES];
+            for (int l : s.lane) used[l] = true;
+            check("song " + s.name + " notes and lanes", ok && used[0] && used[1] && used[2] && used[3]);
+            check("song " + s.name + " chord per 2 beats", s.chordRoot.length * 2 == (int) Math.ceil(s.lengthBeats)
+                    && s.lengthBeats % 4 == 0);
+        }
+        check("judge windows", Melody.judge(0.05) == Melody.PERFECT && Melody.judge(-0.15) == Melody.GOOD
+                && Melody.judge(0.2) == Melody.MISS);
+        Melody.Band b = new Melody.Band();
+        for (int i = 0; i < 3; i++) b.hit();
+        check("band melody only at 3", b.layer == 0 && b.toNext() == 1);
+        b.hit();
+        check("band bass at 4", b.layer == 1);
+        for (int i = 0; i < 10; i++) b.hit();
+        check("band full at 14", b.layer == 3 && b.toNext() == 0 && b.bestStreak == 14);
+        b.miss();
+        check("miss drops one layer", b.layer == 2 && b.streak == 0 && b.bestStreak == 14);
+        check("stars", Melody.stars(19, 20) == 3 && Melody.stars(16, 20) == 2 && Melody.stars(10, 20) == 1
+                && Melody.stars(9, 20) == 0 && Melody.stars(0, 0) == 0);
+        Melody.Flick f = new Melody.Flick();
+        check("flick slow is nothing", f.update(800, 0, 0.00) == -1);
+        check("flick right", f.update(2000, 300, 0.02) == 3);
+        check("flick fires once", f.update(2200, 0, 0.04) == -1);
+        f.update(100, 0, 0.15);
+        check("flick return is ignored", f.update(-2000, 0, 0.2) == -1);
+        f.update(0, 0, 0.6);
+        check("flick left later", f.update(-2000, 0, 0.65) == 0);
+        f.update(0, 0, 1.0);
+        check("flick up (y down)", f.update(100, -1800, 1.1) == 2);
+        f.update(0, 0, 1.5);
+        check("flick down", f.update(0, 1800, 1.6) == 1);
+    }
+
     static void pitchTrackerTests() {
         // the user's real hum, window by window (Milo X recording): ~122 Hz, clarity 0.17-0.56
         PitchTracker t = new PitchTracker();
@@ -550,6 +598,7 @@ public class MotionTest {
         notesTests();
         pitchTrackerTests();
         sliceTests();
+        melodyTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
