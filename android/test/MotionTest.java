@@ -4,6 +4,7 @@ import com.milo.motion.MotionProcessor;
 import com.milo.motion.Notes;
 import com.milo.motion.Packet;
 import com.milo.motion.PitchTracker;
+import com.milo.motion.SliceMath;
 import com.milo.motion.SteeringWheel;
 import com.milo.motion.VoiceLevel;
 import com.milo.motion.World;
@@ -344,6 +345,23 @@ public class MotionTest {
         check("steering: not set up -> 0", new SteeringWheel().angleDeg(new double[]{0, 0, 1}) == 0);
     }
 
+    static void sliceTests() {
+        check("slice through the middle", SliceMath.segmentHitsCircle(0, 100, 200, 100, 100, 100, 40));
+        check("slice grazes the edge", SliceMath.segmentHitsCircle(0, 139, 200, 139, 100, 100, 40));
+        check("slice misses above", !SliceMath.segmentHitsCircle(0, 145, 200, 145, 100, 100, 40));
+        check("slice ends before the fruit", !SliceMath.segmentHitsCircle(0, 100, 50, 100, 100, 100, 40));
+        check("slice starts inside", SliceMath.segmentHitsCircle(100, 100, 300, 300, 100, 100, 40));
+        check("slice zero-length point", SliceMath.segmentHitsCircle(110, 100, 110, 100, 100, 100, 40)
+                && !SliceMath.segmentHitsCircle(200, 100, 200, 100, 100, 100, 40));
+        check("swing speed", near(SliceMath.speed(0, 0, 30, 40, 0.05), 1000, 1e-9) && SliceMath.speed(0, 0, 1, 1, 0) == 0);
+        SliceMath.Combo c = new SliceMath.Combo();
+        check("combo counts one swing", c.cut(1.0) == 1 && c.cut(1.1) == 2 && c.cut(1.3) == 3);
+        check("combo not ended yet", c.endedSwing(1.5) == 0);
+        check("combo ends with its count", c.endedSwing(1.7) == 3 && c.endedSwing(1.8) == 0);
+        check("combo new swing restarts", c.cut(3.0) == 1);
+        check("combo bonus from 3", SliceMath.swingBonus(2) == 0 && SliceMath.swingBonus(3) == 3 && SliceMath.swingBonus(5) == 5);
+    }
+
     static void pitchTrackerTests() {
         // the user's real hum, window by window (Milo X recording): ~122 Hz, clarity 0.17-0.56
         PitchTracker t = new PitchTracker();
@@ -531,6 +549,7 @@ public class MotionTest {
         voiceTests();
         notesTests();
         pitchTrackerTests();
+        sliceTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);

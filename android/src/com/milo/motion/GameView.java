@@ -37,17 +37,18 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     final World world = new World(W, H, System.nanoTime());
 
     // screens
-    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6;
-    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes"};
+    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6, SLICE = 7;
+    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes", "Milo Slice"};
     private static final String[] GAMES_INFO = {"Move your hand: air mouse, collect stars",
             "Live accelerometer, gyro and attitude (test)", "Punch or shake as hard as you can (g)",
             "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic",
             "Blow or sing: louder flies higher (mic)",
-            "Hear a note, sing it back: learn Do Re Mi (mic)"};
+            "Hear a note, sing it back: learn Do Re Mi (mic)",
+            "Swing it like a sword: slice fruit, dodge bombs"};
     private int screen = HOME, homeSel = 0;
     private final Gfx gfx = new Gfx();
     private final AccelTools.LinearAccel la = new AccelTools.LinearAccel();
-    private final Scene[] scenes = new Scene[7];
+    private final Scene[] scenes = new Scene[8];
     private int micSeen = -1;
 
     private boolean airMode = true;
@@ -112,6 +113,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         scenes[RACER] = new CarScene(prefs);
         scenes[BALLOON] = new BalloonScene(prefs);
         scenes[NOTES] = new NotesScene(prefs);
+        scenes[SLICE] = new SliceScene(prefs, air);
         homeSel = Math.max(0, Math.min(GAMES.length - 1, prefs.getInt("lastGame", 0)));
     }
 
@@ -568,9 +570,9 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         textFa(c, "یک بازی انتخاب کن", W / 2, 260, 40, Gfx.MUTED);   // یک بازی انتخاب کن
         int n = GAMES.length;
         float gap = 24, cw = Math.min(330, (W - 80 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
-        float nameSize = cw < 260 ? 34 : cw < 320 ? 38 : 46;
+        float nameSize = cw < 220 ? 30 : cw < 260 ? 34 : cw < 320 ? 38 : 46;
         int[] colors = {Color.rgb(244, 201, 93), Color.rgb(110, 170, 255), Color.rgb(255, 123, 114), Color.rgb(95, 211, 141),
-                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255)};
+                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255), Color.rgb(120, 220, 230)};
         for (int i = 0; i < GAMES.length; i++) {
             float x = x0 + i * (cw + gap);
             boolean sel = i == homeSel;
@@ -609,6 +611,21 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     p.setColor(Color.rgb(90, 140, 90));
                     c.drawRect(x + 30, iy + 80, x + cw - 30, iy + 88, p);
                     break;
+                case SLICE:                                // a cut orange and the blade's streak
+                    p.setColor(Color.rgb(245, 150, 40));
+                    c.drawArc(cx - 120, iy - 60, cx - 10, iy + 50, 100, 180, true, p);
+                    c.drawArc(cx + 10, iy - 40, cx + 120, iy + 70, -80, 180, true, p);
+                    p.setColor(Color.rgb(255, 205, 110));
+                    c.drawArc(cx - 110, iy - 50, cx - 20, iy + 40, 100, 180, true, p);
+                    c.drawArc(cx + 20, iy - 30, cx + 110, iy + 60, -80, 180, true, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeCap(Paint.Cap.ROUND);
+                    p.setStrokeWidth(12);
+                    p.setColor(Color.argb(200, 235, 248, 255));
+                    c.drawLine(cx - 140, iy + 90, cx + 140, iy - 90, p);
+                    p.setStrokeCap(Paint.Cap.BUTT);
+                    p.setStyle(Paint.Style.FILL);
+                    break;
                 case NOTES:                                // three piano keys and a note
                     for (int k = -1; k <= 1; k++)
                         gfx.panel(c, cx - 45 + k * 92, iy - 70, cx + 45 + k * 92, iy + 80,
@@ -642,19 +659,21 @@ public final class GameView extends View implements Choreographer.FrameCallback 
             c.restore();
             text(c, GAMES[i], cx, y0 + 330, nameSize, sel ? colors[i] : Color.WHITE, Paint.Align.CENTER, true);
             p.setTypeface(Typeface.DEFAULT);
-            p.setTextSize(24);
+            boolean narrow = cw < 240;
+            p.setTextSize(narrow ? 21 : 24);
             p.setColor(Gfx.MUTED);
             p.setTextAlign(Paint.Align.CENTER);
-            // word-wrap the description to the card (up to 3 lines)
+            // word-wrap the description to the card (narrow cards: up to 4 smaller lines)
             String[] words = GAMES_INFO[i].split(" ");
             StringBuilder line = new StringBuilder();
-            float ly = y0 + 390, maxW = cw - 24;
+            float ly = y0 + (narrow ? 378 : 390), maxW = cw - 20, step = narrow ? 28 : 35;
+            int maxBreaks = narrow ? 3 : 2;
             int lines = 0;
             for (String w : words) {
                 String tryLine = line.length() == 0 ? w : line + " " + w;
-                if (p.measureText(tryLine) > maxW && line.length() > 0 && lines < 2) {
+                if (p.measureText(tryLine) > maxW && line.length() > 0 && lines < maxBreaks) {
                     c.drawText(line.toString(), cx, ly, p);
-                    ly += 35;
+                    ly += step;
                     lines++;
                     line.setLength(0);
                     line.append(w);
