@@ -28,12 +28,12 @@ mkdir -p "$out/res" "$out/gen" "$out/classes" "$out/test-classes" "$out/dex"
 
 echo "== 1. Unit tests (plain Java)"
 logic=()
-for f in MotionProcessor Packet World AirMouse AccelTools SteeringWheel VoiceLevel Notes PitchTracker SliceMath Melody; do logic+=("$root/src/com/milo/motion/$f.java"); done
+for f in MotionProcessor Packet World AirMouse AccelTools SteeringWheel GravityFilter VoiceLevel Notes PitchTracker SliceMath Melody FlickAim; do logic+=("$root/src/com/milo/motion/$f.java"); done
 javac -encoding UTF-8 -d "$out/test-classes" "${logic[@]}" "$root/test/MotionTest.java"
 java -cp "$out/test-classes" MotionTest
 
 echo "== 2. Images"
-[ -f "$root/res/drawable/banner.png" ] || { echo "res/drawable/banner.png missing (make_images.ps1 makes it)" >&2; exit 1; }
+[ -f "$root/res/drawable/banner.png" ] || { echo "res/drawable/banner.png missing (python tools/make_logo.py makes it)" >&2; exit 1; }
 
 echo "== 3. Resources (aapt2)"
 "$bt/aapt2" compile --dir "$root/res" -o "$out/res/res.zip"

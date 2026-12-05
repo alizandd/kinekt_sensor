@@ -2,6 +2,8 @@ package com.milo.motion;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -25,7 +27,13 @@ import java.util.Set;
  * Setup (air-mouse directions, tilt center) is saved, so a reconnect needs no calibration.
  */
 public final class GameView extends View implements Choreographer.FrameCallback {
-    public interface Host { void exitGame(); }
+    public interface Host {
+        void exitGame();
+        /** Milo Driver: open the PS1 Driver game and feed it this wheel. */
+        default void launchDriver(CarScene wheel) { }
+        /** "Retro Games" tile: open the PS1 Stream game list. Returns an error message, or null. */
+        default String openRetroGames() { return "not available"; }
+    }
 
     private static final float W = 1920f, H = 1080f;
     private static final String TAG = "MiloBle";
@@ -37,19 +45,25 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     final World world = new World(W, H, System.nanoTime());
 
     // screens
-    static final int HOME = -1, STARS = 0, LAB = 1, PUNCH = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6, SLICE = 7, MELODY = 8;
-    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Power Punch", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes", "Milo Slice", "Milo Melody"};
+    static final int HOME = -1, STARS = 0, LAB = 1, BONK = 2, JUMP = 3, RACER = 4, BALLOON = 5, NOTES = 6, SLICE = 7, MELODY = 8, DRIVER = 9, RETRO = 10;
+    private static final String[] GAMES = {"Milo Stars", "Sensor Lab", "Milo Bonk", "Milo Jump", "Milo Racer", "Milo Balloon", "Milo Notes", "Milo Slice", "Milo Melody", "Milo Driver", "Retro Games"};
     private static final String[] GAMES_INFO = {"Move your hand: air mouse, collect stars",
-            "Live accelerometer, gyro and attitude (test)", "Punch or shake as hard as you can (g)",
+            "Live accelerometer, gyro and attitude (test)", "Point, then flick down like a hammer: bonk the moles",
             "Flick the sensor up to jump over rocks", "Steer like a wheel, dodge the traffic",
             "Blow or sing: louder flies higher (mic)",
             "Hear a note, sing it back: learn Do Re Mi (mic)",
             "Swing it like a sword: slice fruit, dodge bombs",
-            "Play the falling notes in a row: build the song"};
+            "Play the falling notes in a row: build the song",
+            "PS1 Driver: turn the wheel to steer, OK = gas",
+            "PS1 and SEGA games list (play with the remote)"};
     private int screen = HOME, homeSel = 0;
+    private String homeMsg = null;          // error shown in the info bar (e.g. PS1 Stream missing)
+    private double homeMsgAt = -10;
+    private static final int HOME_COLS = 6, HOME_ROWS = (GAMES.length + HOME_COLS - 1) / HOME_COLS;
     private final Gfx gfx = new Gfx();
+    private StarsGame stars;
     private final AccelTools.LinearAccel la = new AccelTools.LinearAccel();
-    private final Scene[] scenes = new Scene[9];
+    private final Scene[] scenes = new Scene[10];
     private int micSeen = -1;
 
     private boolean airMode = true;
@@ -73,18 +87,23 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     private boolean menuOpen = false;
     private int menuSel = 0;
     private static final int M_MODE = 0, M_SETUP = 1, M_INVX = 2, M_INVY = 3, M_SENS = 4, M_SPEED = 5, M_DZ = 6,
-            M_RECENTER = 7, M_GYRO = 8, M_RECONNECT = 9, M_LINK = 10, M_GAMES = 11, M_EXIT = 12;
+            M_RECENTER = 7, M_GYRO = 8, M_RECONNECT = 9, M_LINK = 10, M_POINTER = 11, M_GAMES = 12, M_EXIT = 13;
     private static final String[] MENU = {"Control mode", "Direction setup (air mouse)", "Invert X (left/right)",
             "Invert Y (up/down)", "Sensitivity", "Max speed (tilt)", "Dead zone", "Recenter",
-            "Recalibrate gyro (hold still)", "Reconnect sensor", "Connection", "Back to game list", "Exit app"};
+            "Recalibrate gyro (hold still)", "Reconnect sensor", "Connection", "TV pointer (outside Milo)", "Back to game list", "Exit app"};
 
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bg = new Paint();
     private final Path path = new Path();
     private final RectF rect = new RectF();
 
+    private final Bitmap logo;               // Miloo wordmark (res/drawable-nodpi/logo.png) for the top bar
+    private final RectF logoDst = new RectF();
+    private final Paint logoPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+
     public GameView(Context ctx, LinkManager ble, Host host) {
         super(ctx);
+        logo = BitmapFactory.decodeResource(ctx.getResources(), R.drawable.logo);
         this.ble = ble;
         this.host = host;
         setFocusable(true);
@@ -108,16 +127,23 @@ public final class GameView extends View implements Choreographer.FrameCallback 
             hasTiltCenter = true;
         }
         bg.setShader(new LinearGradient(0, 0, 0, H, Color.rgb(16, 29, 44), Color.rgb(9, 17, 27), Shader.TileMode.CLAMP));
+        stars = new StarsGame(world, prefs);
         scenes[LAB] = new LabScene();
-        scenes[PUNCH] = new PunchScene(prefs);
-        scenes[JUMP] = new JumpScene(prefs);
+        scenes[BONK] = new BonkScene(prefs, air);
+        scenes[JUMP] = new JumpScene(prefs, getResources());
         scenes[RACER] = new CarScene(prefs);
         scenes[BALLOON] = new BalloonScene(prefs);
         scenes[NOTES] = new NotesScene(prefs);
         scenes[SLICE] = new SliceScene(prefs, air);
         scenes[MELODY] = new MelodyScene(prefs, air);
+        scenes[DRIVER] = new CarScene(prefs, () -> host.launchDriver((CarScene) scenes[DRIVER]));
         homeSel = Math.max(0, Math.min(GAMES.length - 1, prefs.getInt("lastGame", 0)));
     }
+
+    CarScene driverScene() { return (CarScene) scenes[DRIVER]; }
+
+    /** Test hook (adb: am start ... --ei screen 4). */
+    void openScreenForTest(int s) { if (s >= HOME && s < RETRO) openScreen(s); }
 
     private void openScreen(int s) {
         screen = s;
@@ -230,7 +256,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
             source = "REMOTE";
         }
         speedNow = Math.hypot(v[0], v[1]);
-        if (screen == STARS) world.step(v[0], v[1], dt);
+        if (screen == STARS) stars.update(now, dt, v[0], v[1], streaming && setup == null && !menuOpen);
 
         fpsCount++;
         if (now - statT0 >= 1.0) {
@@ -257,6 +283,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
             save();
             world.x = W / 2;
             world.y = H / 2;
+            stars.snap();
             readyAt = BleClient.now();
         }
     }
@@ -265,6 +292,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         if (airMode) {                       // air mouse: bring Milo back to the middle
             world.x = W / 2;
             world.y = H / 2;
+            stars.snap();
         } else if (proc.lastT != null) {
             proc.startCalibration(BleClient.now());
         }
@@ -302,8 +330,15 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         boolean back = code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_BUTTON_B
                 || code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_INFO;
         if (screen == HOME) {
-            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_LEFT) homeSel = (homeSel + GAMES.length - 1) % GAMES.length;
-            else if (code == KeyEvent.KEYCODE_DPAD_DOWN || code == KeyEvent.KEYCODE_DPAD_RIGHT) homeSel = (homeSel + 1) % GAMES.length;
+            int n = GAMES.length, cells = HOME_ROWS * HOME_COLS;
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT) homeSel = (homeSel + n - 1) % n;
+            else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) homeSel = (homeSel + 1) % n;
+            else if (code == KeyEvent.KEYCODE_DPAD_UP) homeSel = Math.min(n - 1, (homeSel - HOME_COLS + cells) % cells);
+            else if (code == KeyEvent.KEYCODE_DPAD_DOWN) homeSel = Math.min(n - 1, (homeSel + HOME_COLS) % cells);
+            else if (ok && e.getRepeatCount() == 0 && homeSel == RETRO) {   // not a scene: another app's list
+                homeMsg = host.openRetroGames();
+                homeMsgAt = BleClient.now();
+            }
             else if (ok && e.getRepeatCount() == 0) openScreen(homeSel);
             else if (code == KeyEvent.KEYCODE_BACK) host.exitGame();
             else return false;
@@ -317,7 +352,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         }
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_BUTTON_A:
-                if (e.getRepeatCount() == 0) recenter();
+                if (e.getRepeatCount() == 0 && !stars.onOk(BleClient.now())) recenter();
                 return true;
             case KeyEvent.KEYCODE_MENU: case KeyEvent.KEYCODE_SETTINGS: case KeyEvent.KEYCODE_INFO:
             case KeyEvent.KEYCODE_BUTTON_Y: case KeyEvent.KEYCODE_BACK: case KeyEvent.KEYCODE_BUTTON_START:
@@ -375,6 +410,11 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                 if (airMode && !air.isSetUp() && BleClient.STREAMING.equals(ble.state)) startSetup();
                 break;
             case M_LINK: ble.setMode((ble.mode() + (dir > 0 ? 1 : 2)) % 3); break;
+            case M_POINTER: {
+                int n = MouseService.POINTER_NAMES.length;
+                prefs.edit().putInt("tvPointer", (prefs.getInt("tvPointer", MouseService.MILO) + n + dir) % n).apply();
+                break;
+            }
             case M_INVX: proc.invertX = !proc.invertX; break;
             case M_INVY: proc.invertY = !proc.invertY; break;
             case M_SENS: proc.sensitivity = MotionProcessor.clamp(proc.sensitivity + 0.1 * dir, 0.3, 3.0); break;
@@ -391,7 +431,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
 
     private void activate() {
         switch (menuSel) {
-            case M_MODE: case M_INVX: case M_INVY: case M_LINK: adjust(1); break;
+            case M_MODE: case M_INVX: case M_INVY: case M_LINK: case M_POINTER: adjust(1); break;
             case M_SETUP: menuOpen = false; airMode = true; startSetup(); save(); break;
             case M_RECENTER: menuOpen = false; recenter(); break;
             case M_GYRO: ble.sendCommand("c"); menuOpen = false; break;
@@ -434,10 +474,16 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         p.setStrokeWidth(2);
         for (int i = 0; i < W; i += 80) c.drawLine(i, 0, i, H, p);
         for (int i = 0; i < H; i += 80) c.drawLine(0, i, W, i, p);
+        if (screen == STARS || screen == HOME) stars.drawBackground(c, now);
+        else if (screen > STARS) scenes[screen].drawBackground(c, now, gfx);
 
-        text(c, "MILO", 40, 70, 60, Color.rgb(233, 240, 253), Paint.Align.LEFT, true);
-        if (screen == STARS)
-            text(c, "★ " + world.score, W - 40, 70, 56, Color.rgb(244, 201, 93), Paint.Align.RIGHT, true);
+        if (logo != null) {                       // fits in the 30..220 px slot left of the status text
+            float lh = 52, lw = lh * logo.getWidth() / logo.getHeight();
+            logoDst.set(28, 24, 28 + lw, 24 + lh);
+            c.drawBitmap(logo, null, logoDst, logoPaint);
+        } else {
+            text(c, "MILO", 40, 70, 60, Color.rgb(233, 240, 253), Paint.Align.LEFT, true);
+        }
         text(c, String.format(Locale.US, "FPS %3.0f  %2.0fHz", fps, rateHz), W - 40, 105, 26, Color.rgb(164, 192, 222), Paint.Align.RIGHT, false);
 
         String st = ble.state;
@@ -452,12 +498,10 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         if (screen == HOME) {
             drawHome(c);
         } else if (screen == STARS) {
-            drawHud(c, now);                      // HUD first: Milo and the star are drawn on top of it
-            drawStar(c, (float) world.starX, (float) world.starY);
-            drawCat(c, (float) world.x, (float) world.y);
-            text(c, airMode ? "Remote: arrows = move   OK = Milo to center   BACK/MENU = settings"
-                            : "Remote: arrows = move   OK = recenter   BACK/MENU = settings", W / 2, H - 24, 26,
-                    Color.rgb(120, 150, 180), Paint.Align.CENTER, false);
+            if (menuOpen) drawHud(c, now);        // sensor diagnostics only with the settings open
+            stars.draw(c, now, gfx);
+            text(c, "Catch the stars  •  avoid the bombs    OK = Milo to center    BACK = settings", W / 2, H - 24, 26,
+                    Color.rgb(150, 160, 210), Paint.Align.CENTER, false);
         } else {
             scenes[screen].draw(c, now, gfx);
         }
@@ -568,27 +612,47 @@ public final class GameView extends View implements Choreographer.FrameCallback 
     }
 
     private void drawHome(Canvas c) {
-        text(c, "Choose a game", W / 2, 200, 64, Color.WHITE, Paint.Align.CENTER, true);
-        textFa(c, "یک بازی انتخاب کن", W / 2, 260, 40, Gfx.MUTED);   // یک بازی انتخاب کن
-        int n = GAMES.length;
-        float gap = n > 8 ? 16 : 24, cw = Math.min(330, (W - 60 - (n - 1) * gap) / n), ch = 470, x0 = (W - (n * cw + (n - 1) * gap)) / 2, y0 = 330;
-        float nameSize = cw < 200 ? 28 : cw < 220 ? 30 : cw < 260 ? 34 : cw < 320 ? 38 : 46;
-        int[] colors = {Color.rgb(244, 201, 93), Color.rgb(110, 170, 255), Color.rgb(255, 123, 114), Color.rgb(95, 211, 141),
-                Color.rgb(244, 160, 70), Color.rgb(236, 92, 84), Color.rgb(186, 140, 255), Color.rgb(120, 220, 230), Color.rgb(255, 150, 200)};
+        double tNow = BleClient.now();
+        float mb = (float) Math.sin(tNow * 3) * 6;                // Milo mascots bobbing next to the title
+        Gfx.drawCatStatic(c, p, path, rect, W / 2 - 380, 160 + mb, 2.4f, ((int) (tNow / 3)) % 3 == 0, false);
+        Gfx.drawCatStatic(c, p, path, rect, W / 2 + 380, 160 - mb, 2.4f, ((int) (tNow / 3)) % 3 == 1, false);
+        text(c, "CHOOSE A GAME", W / 2 + 4, 179, 64, Color.argb(150, 0, 0, 0), Paint.Align.CENTER, true);
+        text(c, "CHOOSE A GAME", W / 2, 175, 64, Gfx.YELLOW, Paint.Align.CENTER, true);
+        textFa(c, "یک بازی انتخاب کن", W / 2, 225, 34, Gfx.MUTED);   // یک بازی انتخاب کن
+
+        // 6 x 2 grid of square game tiles
+        final int cols = HOME_COLS;
+        final float s = 270, gap = 30;
+        final float x0 = (W - (cols * s + (cols - 1) * gap)) / 2, y0 = 265;
+        int[] colors = {Color.rgb(244, 190, 60), Color.rgb(80, 150, 255), Color.rgb(255, 95, 90), Color.rgb(60, 200, 120),
+                Color.rgb(250, 140, 50), Color.rgb(236, 80, 140), Color.rgb(160, 110, 255), Color.rgb(40, 200, 210), Color.rgb(255, 120, 190), Color.rgb(60, 170, 255), Color.rgb(140, 100, 240)};
         for (int i = 0; i < GAMES.length; i++) {
-            float x = x0 + i * (cw + gap);
+            float x = x0 + (i % cols) * (s + gap), y = y0 + (i / cols) * (s + gap + 10);
             boolean sel = i == homeSel;
-            gfx.panel(c, x, y0, x + cw, y0 + ch, sel ? Color.rgb(36, 66, 100) : Color.argb(200, 18, 32, 48), 26);
-            if (sel) {
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(8);
-                p.setColor(colors[i]);
-                rect.set(x, y0, x + cw, y0 + ch);
-                c.drawRoundRect(rect, 26, 26, p);
-                p.setStyle(Paint.Style.FILL);
+            int col = colors[i % colors.length];
+            int dark = Color.rgb(Color.red(col) * 45 / 100, Color.green(col) * 45 / 100, Color.blue(col) * 45 / 100);
+            c.save();
+            if (sel) {                                     // selected tile: pops up, bigger, glowing
+                float pulse = (float) Math.sin(tNow * 5);
+                c.translate(0, -10 - pulse * 4);
+                c.scale(1.1f, 1.1f, x + s / 2, y + s / 2);
+                gfx.panel(c, x - 16, y - 16, x + s + 16, y + s + 26, GameFx.withAlpha(col, (int) (90 + 40 * pulse)), 46);
             }
-            float cx = x + cw / 2, iy = y0 + 150;
-            float iconK = Math.min(1f, cw / 330f);         // icons were drawn for 330 px cards
+            gfx.panel(c, x + 6, y + 18, x + s + 6, y + s + 22, Color.argb(110, 0, 0, 0), 34);   // shadow
+            gfx.panel(c, x, y + 12, x + s, y + s + 12, dark, 34);                                 // 3D button edge
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(0, y, 0, y + s, col, Color.rgb(
+                    Color.red(col) * 65 / 100, Color.green(col) * 65 / 100, Color.blue(col) * 65 / 100), Shader.TileMode.CLAMP));
+            rect.set(x, y, x + s, y + s);
+            c.drawRoundRect(rect, 34, 34, p);
+            p.setShader(null);
+            p.setColor(Color.argb(55, 255, 255, 255));                    // glossy top half
+            rect.set(x + 8, y + 8, x + s - 8, y + s * 0.45f);
+            c.drawRoundRect(rect, 28, 28, p);
+            p.setColor(Color.argb(70, 0, 0, 0));                          // icon plate
+            c.drawCircle(x + s / 2, y + 110, 90, p);
+            float cx = x + s / 2, iy = y + 110;
+            float iconK = 0.62f;                           // icons were drawn for 330 px cards
             c.save();
             c.scale(iconK, iconK, cx, iy);
             switch (i) {                                   // simple icons
@@ -602,16 +666,38 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     for (int k = 0; k < 13; k++)
                         c.drawLine(cx - 130 + k * 20, iy + (float) Math.sin(k * 0.9) * 50, cx - 110 + k * 20, iy + (float) Math.sin((k + 1) * 0.9) * 50, p);
                     break;
-                case PUNCH:
-                    p.setColor(colors[i]);
-                    c.drawCircle(cx, iy, 70, p);
-                    text(c, "8g", cx, iy + 22, 60, Color.WHITE, Paint.Align.CENTER, true);
+                case BONK:                                 // a mole peeking out of its hole, and a mallet
+                    p.setColor(Color.rgb(50, 32, 22));
+                    rect.set(cx - 110, iy + 50, cx + 50, iy + 100);
+                    c.drawOval(rect, p);
+                    p.setColor(Color.rgb(150, 100, 70));
+                    rect.set(cx - 85, iy - 50, cx + 25, iy + 75);
+                    c.drawRoundRect(rect, 55, 55, p);
+                    p.setColor(Color.WHITE);
+                    c.drawCircle(cx - 52, iy - 12, 13, p);
+                    c.drawCircle(cx - 8, iy - 12, 13, p);
+                    p.setColor(Color.rgb(30, 25, 30));
+                    c.drawCircle(cx - 50, iy - 10, 6, p);
+                    c.drawCircle(cx - 6, iy - 10, 6, p);
+                    p.setColor(Color.rgb(240, 120, 140));
+                    c.drawCircle(cx - 30, iy + 14, 11, p);
+                    p.setColor(Color.rgb(150, 104, 66));
+                    rect.set(cx - 110, iy + 72, cx + 50, iy + 108);
+                    c.drawRect(rect, p);
+                    c.save();
+                    c.rotate(-30, cx + 70, iy - 20);
+                    p.setColor(Color.rgb(175, 120, 70));
+                    c.drawRect(cx + 62, iy - 40, cx + 78, iy + 90, p);
+                    p.setColor(Color.rgb(220, 70, 60));
+                    rect.set(cx + 20, iy - 90, cx + 120, iy - 30);
+                    c.drawRoundRect(rect, 16, 16, p);
+                    c.restore();
                     break;
                 case JUMP:
                     gfx.drawCat(c, cx - 40, iy - 30, 2.0f);
                     gfx.panel(c, cx + 50, iy + 10, cx + 110, iy + 80, Color.rgb(130, 120, 110), 12);
                     p.setColor(Color.rgb(90, 140, 90));
-                    c.drawRect(x + 30, iy + 80, x + cw - 30, iy + 88, p);
+                    c.drawRect(cx - 130, iy + 80, cx + 130, iy + 88, p);
                     break;
                 case MELODY:                               // four coloured note bars rising, and a note
                     int[] lc = {Color.rgb(255, 123, 114), Color.rgb(244, 201, 93), Color.rgb(95, 211, 141), Color.rgb(110, 170, 255)};
@@ -651,6 +737,17 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     gfx.drawCat(c, cx, iy + 46, 0.9f);
                     text(c, "♪", cx + 95, iy - 50, 60, colors[i], Paint.Align.CENTER, true);
                     break;
+                case RETRO: {                              // a game pad: D-pad and four buttons
+                    gfx.panel(c, cx - 150, iy - 70, cx + 150, iy + 70, Color.rgb(40, 44, 60), 60);
+                    gfx.panel(c, cx - 140, iy - 60, cx + 140, iy + 60, Color.rgb(70, 76, 100), 52);
+                    p.setColor(Color.rgb(230, 235, 245));
+                    c.drawRect(cx - 108, iy - 12, cx - 48, iy + 12, p);
+                    c.drawRect(cx - 90, iy - 30, cx - 66, iy + 30, p);
+                    int[] bc = {Color.rgb(235, 70, 80), Color.rgb(60, 190, 120), Color.rgb(80, 140, 250), Color.rgb(245, 200, 60)};
+                    float[][] bp = {{78, -26}, {104, 0}, {78, 26}, {52, 0}};
+                    for (int k = 0; k < 4; k++) { p.setColor(bc[k]); c.drawCircle(cx + bp[k][0], iy + bp[k][1], 14, p); }
+                    break;
+                }
                 default:                                   // racer: car + steering wheel
                     gfx.panel(c, cx - 95, iy - 75, cx - 15, iy + 75, colors[i], 22);
                     gfx.panel(c, cx - 85, iy - 55, cx - 25, iy - 25, Color.rgb(170, 210, 240), 8);
@@ -665,34 +762,50 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                     break;
             }
             c.restore();
-            text(c, GAMES[i], cx, y0 + 330, nameSize, sel ? colors[i] : Color.WHITE, Paint.Align.CENTER, true);
-            p.setTypeface(Typeface.DEFAULT);
-            boolean narrow = cw < 240;
-            p.setTextSize(narrow ? 21 : 24);
-            p.setColor(Gfx.MUTED);
-            p.setTextAlign(Paint.Align.CENTER);
-            // word-wrap the description to the card (narrow cards: up to 4 smaller lines)
-            String[] words = GAMES_INFO[i].split(" ");
-            StringBuilder line = new StringBuilder();
-            float ly = y0 + (narrow ? 378 : 390), maxW = cw - 20, step = narrow ? 28 : 35;
-            int maxBreaks = narrow ? 3 : 2;
-            int lines = 0;
-            for (String w : words) {
-                String tryLine = line.length() == 0 ? w : line + " " + w;
-                if (p.measureText(tryLine) > maxW && line.length() > 0 && lines < maxBreaks) {
-                    c.drawText(line.toString(), cx, ly, p);
-                    ly += step;
-                    lines++;
-                    line.setLength(0);
-                    line.append(w);
-                } else {
-                    line.setLength(0);
-                    line.append(tryLine);
-                }
+            String name = GAMES[i].startsWith("Milo ") ? GAMES[i].substring(5) : GAMES[i];   // short label on the tile
+            float ts = name.length() > 8 ? 34 : 40;
+            text(c, name, cx + 2, y + s - 31, ts, Color.argb(140, 0, 0, 0), Paint.Align.CENTER, true);
+            text(c, name, cx, y + s - 34, ts, Color.WHITE, Paint.Align.CENTER, true);
+            p.setStyle(Paint.Style.STROKE);                               // border: white + thick when selected
+            p.setStrokeWidth(sel ? 8 : 3);
+            p.setColor(sel ? Color.WHITE : Color.argb(90, 255, 255, 255));
+            rect.set(x, y, x + s, y + s);
+            c.drawRoundRect(rect, 34, 34, p);
+            p.setStyle(Paint.Style.FILL);
+            if (sel) {                                     // round "play" badge on the corner
+                float bx = x + s - 18, by = y + 18;
+                p.setColor(Color.WHITE);
+                c.drawCircle(bx, by, 36, p);
+                p.setColor(dark);
+                path.reset();
+                path.moveTo(bx - 10, by - 17);
+                path.lineTo(bx + 18, by);
+                path.lineTo(bx - 10, by + 17);
+                path.close();
+                c.drawPath(path, p);
             }
-            if (line.length() > 0) c.drawText(line.toString(), cx, ly, p);
+            c.restore();                                   // tile lift/scale
         }
-        text(c, "Remote: Left/Right choose   OK start   BACK exit", W / 2, H - 70, 30, Gfx.MUTED, Paint.Align.CENTER, false);
+
+        // info bar: only the selected game's description
+        int sc = colors[homeSel % colors.length];
+        float bt = 960, bb = 1036, bl = 210, br = W - 210;
+        gfx.panel(c, bl, bt, br, bb, Color.argb(215, 10, 18, 34), 38);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(4);
+        p.setColor(GameFx.withAlpha(sc, 200));
+        rect.set(bl, bt, br, bb);
+        c.drawRoundRect(rect, 38, 38, p);
+        p.setStyle(Paint.Style.FILL);
+        text(c, GAMES[homeSel], bl + 40, bt + 50, 38, sc, Paint.Align.LEFT, true);
+        p.setTypeface(Typeface.DEFAULT_BOLD);
+        p.setTextSize(38);
+        float nameW = p.measureText(GAMES[homeSel]);
+        boolean err = homeMsg != null && tNow - homeMsgAt < 5;
+        text(c, err ? homeMsg : GAMES_INFO[homeSel], bl + 70 + nameW, bt + 50, 30, err ? Gfx.RED : Color.rgb(225, 232, 245), Paint.Align.LEFT, false);
+        gfx.panel(c, br - 210, bt + 12, br - 14, bb - 12, Gfx.GREEN, 28);
+        text(c, "OK ▶ PLAY", br - 112, bt + 50, 30, Color.rgb(10, 30, 20), Paint.Align.CENTER, true);
+        text(c, "◀ ▶ ▲ ▼  choose     BACK  exit", W / 2, H - 14, 24, Gfx.MUTED, Paint.Align.CENTER, false);
     }
 
     private void drawSetup(Canvas c, double now) {
@@ -789,7 +902,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
         p.setStyle(Paint.Style.FILL);
         p.setColor(Color.argb(170, 0, 0, 0));
         c.drawRect(0, 0, W, H, p);
-        float x0 = 520, y0 = 50, rowH = 63;
+        float x0 = 520, y0 = 40, rowH = 60;
         p.setColor(Color.rgb(16, 31, 47));
         rect.set(x0, y0 - 20, W - x0, y0 + 150 + rowH * MENU.length);
         c.drawRoundRect(rect, 24, 24, p);
@@ -808,6 +921,16 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                 case M_MODE: val = airMode ? "◀ AIR MOUSE ▶" : "◀ TILT ▶"; break;
                 case M_SETUP: val = air.isSetUp() ? "saved" : "not set"; break;
                 case M_LINK: val = "\u25C0 " + LinkManager.MODE_NAMES[ble.mode()] + " \u25B6"; break;
+                case M_POINTER: {
+                    int st = prefs.getInt("tvPointer", MouseService.MILO);
+                    val = "\u25C0 " + MouseService.POINTER_NAMES[st] + " \u25B6";
+                    p.setTypeface(Typeface.DEFAULT_BOLD);
+                    p.setTextSize(32);
+                    float vx = W - x0 - 50 - p.measureText(val) - 40;   // a preview of the pointer left of its name
+                    boolean arrow = st == MouseService.ARROW;
+                    MouseService.drawPointer(c, p, path, rect, st, vx - (arrow ? 14 : 0), y - 12 - (arrow ? 22 : 0), 0.8f, false);
+                    break;
+                }
                 case M_INVX: val = proc.invertX ? "ON" : "OFF"; break;
                 case M_INVY: val = proc.invertY ? "ON" : "OFF"; break;
                 case M_SENS: val = String.format(Locale.US, "◀ %.1f ▶", proc.sensitivity); break;
@@ -822,58 +945,4 @@ public final class GameView extends View implements Choreographer.FrameCallback 
                 y0 + 100 + MENU.length * rowH, 20, Color.rgb(150, 175, 200), Paint.Align.CENTER, false);
     }
 
-    private void drawStar(Canvas c, float x, float y) {
-        p.setStyle(Paint.Style.FILL);
-        p.setColor(Color.rgb(255, 220, 100));
-        c.drawCircle(x, y, (float) World.STAR_R, p);
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(6);
-        p.setColor(Color.rgb(248, 167, 32));
-        c.drawCircle(x, y, (float) World.STAR_R, p);
-        text(c, "★", x, y + 15, 44, Color.rgb(128, 86, 13), Paint.Align.CENTER, true);
-    }
-
-    private void drawCat(Canvas c, float x, float y) {
-        final float k = 1.9f;
-        int fur = Color.rgb(228, 166, 126), line = Color.rgb(168, 106, 80);
-        for (int side = -1; side <= 1; side += 2) {        // ears
-            path.reset();
-            path.moveTo(x + side * 15 * k, y - 7 * k);
-            path.lineTo(x + side * 15 * k, y - 28 * k);
-            path.lineTo(x + side * 1 * k, y - 15 * k);
-            path.close();
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(fur);
-            c.drawPath(path, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(3);
-            p.setColor(line);
-            c.drawPath(path, p);
-        }
-        rect.set(x - 20 * k, y - 15 * k, x + 20 * k, y + 18 * k);  // head
-        p.setStyle(Paint.Style.FILL);
-        p.setColor(fur);
-        c.drawOval(rect, p);
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(4);
-        p.setColor(line);
-        c.drawOval(rect, p);
-        p.setStyle(Paint.Style.FILL);
-        p.setColor(Color.rgb(33, 51, 65));
-        c.drawCircle(x - 7 * k, y - 3 * k, 2.5f * k, p);           // eyes
-        c.drawCircle(x + 7 * k, y - 3 * k, 2.5f * k, p);
-        path.reset();                                             // nose
-        path.moveTo(x - 3 * k, y + 3 * k);
-        path.lineTo(x + 3 * k, y + 3 * k);
-        path.lineTo(x, y + 7 * k);
-        path.close();
-        p.setColor(Color.rgb(145, 80, 75));
-        c.drawPath(path, p);
-        p.setColor(Color.rgb(107, 74, 58));
-        p.setStrokeWidth(2);
-        for (int side = -1; side <= 1; side += 2) {               // whiskers
-            c.drawLine(x + side * 6 * k, y + 5 * k, x + side * 22 * k, y + 2 * k, p);
-            c.drawLine(x + side * 6 * k, y + 7 * k, x + side * 22 * k, y + 9 * k, p);
-        }
-    }
 }

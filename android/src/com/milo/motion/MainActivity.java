@@ -3,6 +3,9 @@ package com.milo.motion;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.ComponentName;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,6 +21,7 @@ public final class MainActivity extends Activity implements GameView.Host {
     private LinkManager link;
     private GameView view;
     private boolean asked = false;
+    private DriverBridge driver;      // non-null while the PS1 Driver game is fed from here
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -29,6 +33,9 @@ public final class MainActivity extends Activity implements GameView.Host {
         view = new GameView(this, link, this);
         setContentView(view);
         view.requestFocus();
+        // test hook: --ei screen 4  opens a game directly (4 = Milo Racer)
+        int sc = getIntent().getIntExtra("screen", -2);
+        if (sc >= -1) view.openScreenForTest(sc);
     }
 
     // Links live from onStart to onStop (NOT onResume/onPause): system dialogs such as the
@@ -36,13 +43,22 @@ public final class MainActivity extends Activity implements GameView.Host {
     // stopping the links there would cancel the very request the dialog is asking about.
     @Override protected void onStart() {
         super.onStart();
+        if (driver != null) {                       // back from the Driver game: the UI loop polls again
+            driver.stop();
+            driver = null;
+            view.driverScene().driverReturned(BleClient.now());
+        }
+        MouseService.appUsesSensor(true);           // the TV-wide mouse lets go of the sensor
         String[] missing = missingPermissions();
         if (missing.length == 0 || asked) startLinks();
         else { asked = true; requestPermissions(missing, REQ_PERMS); }
     }
 
     @Override protected void onStop() {
-        link.stop();
+        if (driver == null) {                       // Milo Driver keeps the sensor link while the game runs
+            link.stop();
+            MouseService.appUsesSensor(false);      // outside Milo, Milo X is the TV's mouse
+        }
         super.onStop();
     }
 
@@ -55,6 +71,7 @@ public final class MainActivity extends Activity implements GameView.Host {
 
     @Override protected void onPause() {
         view.stopLoop();
+        if (driver != null) driver.handOver();
         super.onPause();
     }
 
@@ -88,5 +105,34 @@ public final class MainActivity extends Activity implements GameView.Host {
         return super.dispatchKeyEvent(e);
     }
 
+    @Override protected void onDestroy() {
+        if (driver != null) { driver.stop(); driver = null; link.stop(); MouseService.appUsesSensor(false); }
+        super.onDestroy();
+    }
+
     @Override public void exitGame() { finish(); }
+
+    /** "Retro Games" tile: the PS1 Stream app's game list (PS1 discs and Sega cartridges). */
+    @Override public String openRetroGames() {
+        try {
+            startActivity(new Intent().setComponent(new ComponentName(DriverBridge.PS1_PACKAGE, DriverBridge.PS1_PACKAGE + ".MainActivity"))
+                    .putExtra("fromMilo", true));   // leaving a game there comes back to this menu
+            return null;
+        } catch (ActivityNotFoundException e) {
+            return "PS1 Stream is not installed on this TV";
+        }
+    }
+
+    @Override public void launchDriver(CarScene wheel) {
+        if (driver != null) return;
+        DriverBridge b = new DriverBridge(this, link, wheel);
+        b.start();
+        String err = DriverBridge.launchGame(this, "driver-openbios");   // Milo Driver = the PS1 Driver game only
+        if (err != null) {
+            b.stop();
+            wheel.driverFailed(err, BleClient.now());
+            return;
+        }
+        driver = b;
+    }
 }

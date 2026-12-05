@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Milo Motion</string>
+    <string name="mouse_name">Milo X Air Mouse</string>
+    <string name="mouse_desc">Use Milo X as a mouse on the whole TV: point to move the pointer, flick down like a hammer to click. Milo only draws a pointer and taps where it is; it does not read the screen.</string>
 </resources>

@@ -10,6 +10,7 @@ public final class World {
     public int score = 0;
     public double starX, starY;
     public boolean moving = false;
+    public double catScale = 1;        // Milo grows as he collects stars (Milo Stars)
     private final Random rng;
 
     public World(double w, double h, long seed) {
@@ -25,12 +26,13 @@ public final class World {
     /** Move by velocity (px/s) for dt seconds. Returns true if a star was collected. */
     public boolean step(double vx, double vy, double dt) {
         dt = Math.max(0, Math.min(dt, 0.1));
-        double nx = Math.min(Math.max(x + vx * dt, CAT_R), w - CAT_R);
-        double ny = Math.min(Math.max(y + vy * dt, HUD_TOP), h - CAT_R);
+        double r = CAT_R * catScale;
+        double nx = Math.min(Math.max(x + vx * dt, r), w - r);
+        double ny = Math.min(Math.max(y + vy * dt, HUD_TOP + (catScale - 1) * 60), h - r);
         moving = nx != x || ny != y;
         x = nx;
         y = ny;
-        if (Math.hypot(x - starX, y - starY) < CAT_R + STAR_R - 10) {
+        if (Math.hypot(x - starX, y - starY) < r + STAR_R - 10) {
             score++;
             newStar();
             return true;

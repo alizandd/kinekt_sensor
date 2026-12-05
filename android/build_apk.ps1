@@ -24,12 +24,12 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force "$out\res", "$out\gen", "$out\classes", "$out\test-classes", "$out\dex" | Out-Null
 
 Write-Host "== 1. Unit tests (plain Java)"
-$logic = @("MotionProcessor.java", "Packet.java", "World.java", "AirMouse.java", "AccelTools.java", "SteeringWheel.java", "VoiceLevel.java", "Notes.java", "PitchTracker.java", "SliceMath.java", "Melody.java") | ForEach-Object { Join-Path $root "src\com\milo\motion\$_" }
+$logic = @("MotionProcessor.java", "Packet.java", "World.java", "AirMouse.java", "AccelTools.java", "SteeringWheel.java", "GravityFilter.java", "VoiceLevel.java", "Notes.java", "PitchTracker.java", "SliceMath.java", "Melody.java", "FlickAim.java") | ForEach-Object { Join-Path $root "src\com\milo\motion\$_" }
 Run $javac (@("-encoding", "UTF-8", "-d", "$out\test-classes") + $logic + @("$root\test\MotionTest.java"))
 Run $java @("-cp", "$out\test-classes", "MotionTest")
 
 Write-Host "== 2. Images"
-if (-not (Test-Path "$root\res\drawable\banner.png")) { & "$root\tools\make_images.ps1" }
+if (-not (Test-Path "$root\res\drawable\banner.png")) { & python "$root\tools\make_logo.py" }
 
 Write-Host "== 3. Resources (aapt2)"
 Run "$bt\aapt2.exe" @("compile", "--dir", "$root\res", "-o", "$out\res\res.zip")

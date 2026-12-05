@@ -22,6 +22,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
 
+    <!-- Milo Driver: keep the sensor link alive while the PS1 Driver game (another app) is in front;
+         the game binds to BridgeService (exported) to receive the wheel -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <queries>
+        <package android:name="dev.ps1stream.tv" />
+    </queries>
+
     <!-- Bluetooth is optional now: TVs without Bluetooth use Wi-Fi -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
@@ -45,5 +53,20 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".BridgeService"
+            android:exported="true"
+            android:foregroundServiceType="connectedDevice" />
+        <!-- Milo X as a mouse for the whole TV (Settings > Accessibility > Milo X Air Mouse) -->
+        <service
+            android:name=".MouseService"
+            android:label="@string/mouse_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/milo_mouse" />
+        </service>
     </application>
 </manifest>

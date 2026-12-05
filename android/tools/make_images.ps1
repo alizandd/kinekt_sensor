@@ -1,4 +1,4 @@
-# Generates res/drawable/banner.png (320x180, Android TV launcher) and icon.png (192x192).
+# OLD placeholder art (superseded by make_logo.py, which builds banner/icon from the Miloo logo).
 Add-Type -AssemblyName System.Drawing
 $res = Join-Path $PSScriptRoot "..\res\drawable"
 New-Item -ItemType Directory -Force $res | Out-Null

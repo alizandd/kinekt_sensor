@@ -1,5 +1,6 @@
 import com.milo.motion.AccelTools;
 import com.milo.motion.AirMouse;
+import com.milo.motion.FlickAim;
 import com.milo.motion.MotionProcessor;
 import com.milo.motion.Notes;
 import com.milo.motion.Packet;
@@ -7,6 +8,7 @@ import com.milo.motion.PitchTracker;
 import com.milo.motion.SliceMath;
 import com.milo.motion.Melody;
 import com.milo.motion.SteeringWheel;
+import com.milo.motion.GravityFilter;
 import com.milo.motion.VoiceLevel;
 import com.milo.motion.World;
 
@@ -312,6 +314,12 @@ public class MotionTest {
         return mul(R, new double[]{-Math.sin(t), 0, Math.cos(t)});
     }
 
+    /** Like upAfterTurn, plus the top of the wheel pushed away from the player by pushDeg (about world X). */
+    static double[] upAfterTurnPush(double[][] R, double thetaDeg, double pushDeg) {
+        double t = Math.toRadians(thetaDeg), q = Math.toRadians(pushDeg);
+        return mul(R, new double[]{-Math.sin(t) * Math.cos(q), -Math.sin(q), Math.cos(t) * Math.cos(q)});
+    }
+
     static void steeringTests() {
         Random r = new Random(21);
         int ok = 0;
@@ -344,6 +352,105 @@ public class MotionTest {
         sw.inverted = true;
         check("steering: flip key reverses direction", sw.angleDeg(upAfterTurn(R, 30)) < -25);
         check("steering: not set up -> 0", new SteeringWheel().angleDeg(new double[]{0, 0, 1}) == 0);
+        // push / pull (Milo Driver gas and brake), for random grips and while turned
+        Random rp = new Random(77);
+        int pushOk = 0;
+        for (int g = 0; g < 30; g++) {
+            double[][] Rg = randomRotation(rp);
+            SteeringWheel w = new SteeringWheel();
+            w.setStraight(upAfterTurn(Rg, 0));
+            if (!w.setRightHold(upAfterTurn(Rg, 45))) continue;
+            boolean good = true;
+            for (double th : new double[]{-50, 0, 35})
+                for (double q : new double[]{-30, -10, 0, 15, 30}) {
+                    double[] u = upAfterTurnPush(Rg, th, q);
+                    if (Math.abs(w.pushDeg(u) - q) > 1.0 || Math.abs(w.angleDeg(u) - th) > 1.0) {
+                        good = false;
+                        System.out.printf("  push grip %d: turn %.0f push %.0f -> push %.1f angle %.1f%n", g, th, q, w.pushDeg(u), w.angleDeg(u));
+                    }
+                }
+            if (good) pushOk++;
+        }
+        check("steering: push/pull angle within 1 deg, turn unaffected, 30 grips (" + pushOk + ")", pushOk == 30);
+        {   // re-straighten while tilted: push is measured from the new straight grip
+            double[][] Rg = randomRotation(new Random(9));
+            SteeringWheel w = new SteeringWheel();
+            w.setStraight(upAfterTurn(Rg, 0));
+            w.setRightHold(upAfterTurn(Rg, 45));
+            w.setStraight(upAfterTurnPush(Rg, 0, -20));
+            check("steering: push is relative to the re-straightened grip",
+                    Math.abs(w.pushDeg(upAfterTurnPush(Rg, 0, -20))) < 0.5 && Math.abs(w.pushDeg(upAfterTurnPush(Rg, 0, 0)) - 20) < 1.0);
+        }
+        check("steering: push not set up -> 0", new SteeringWheel().pushDeg(new double[]{0, 1, 0}) == 0);
+        gravityTests();
+    }
+
+    /** Sensor turns about sensor axis w (deg/s); true up evolves by dg/dt = -w x g (sign s = firmware convention). */
+    static void gravityTests() {
+        for (int s : new int[]{1, -1}) {
+            GravityFilter f = new GravityFilter();
+            double[] g = {0, -1, 0};
+            double dt = 0.02, maxErr = 0, shakeErr = 0;
+            Random r = new Random(7);
+            for (int i = 0; i < 1500; i++) {
+                double t = i * dt;
+                double[] w = {120 * Math.sin(t * 2.1), 60 * Math.sin(t * 1.3 + 1), 90 * Math.sin(t * 0.7 + 2)};   // deg/s
+                double k = Math.toRadians(1) * s;
+                double[] n = {g[0] - (w[1] * k * g[2] - w[2] * k * g[1]) * dt,
+                              g[1] - (w[2] * k * g[0] - w[0] * k * g[2]) * dt,
+                              g[2] - (w[0] * k * g[1] - w[1] * k * g[0]) * dt};
+                double nn = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                g = new double[]{n[0] / nn, n[1] / nn, n[2] / nn};
+                boolean shake = i > 1200 && i < 1300;                    // 2 s of shaking: accel is useless
+                double[] a = shake ? new double[]{2.5 * g[0] + 0.5 * r.nextGaussian(), 2.5 * g[1] + 0.5 * r.nextGaussian(), 2.5 * g[2]}   // ~2.5 g jolts
+                                   : new double[]{g[0] + 0.03 * r.nextGaussian(), g[1] + 0.03 * r.nextGaussian(), g[2] + 0.03 * r.nextGaussian()};
+                double[] u = f.update(w[0], w[1], w[2], a[0], a[1], a[2], dt);
+                double e = SteeringWheel.angleBetween(u, g);
+                if (i > 600 && !shake) maxErr = Math.max(maxErr, e);
+                if (shake) shakeErr = Math.max(shakeErr, e);
+            }
+            check(String.format("gravity filter (gyro sign %+d): picks the sign, tracks within 4 deg (%.1f), shaking within 8 deg (%.1f)",
+                    s, maxErr, shakeErr), f.sign() == s && maxErr < 4 && shakeErr < 8);
+        }
+    }
+
+    /** Runs one frame of FlickAim with pointer motion v (px/s down) and returns true on a click. */
+    static boolean flickFrame(FlickAim f, double t, double ry, float[] cur, double dt) {
+        boolean frozen = f.beforeMove(t, ry, 0, true, cur[0], cur[1]);
+        float ox = cur[0], oy = cur[1];
+        if (!frozen) cur[1] += (float) (ry * 40 * dt);          // gain 40 px/deg like the air mouse
+        return f.afterMove(t, ry, true, ox, oy);
+    }
+
+    static void flickTests() {
+        double dt = 1 / 60.0;
+        // aim at (500, 500), raise Milo X fast (pointer jumps up), then strike down: the click is at the aim
+        FlickAim f = new FlickAim();
+        float[] cur = {500, 500};
+        double t = 0;
+        int clicks = 0;
+        float cx = 0, cy = 0;
+        for (int i = 0; i < 20; i++, t += dt) flickFrame(f, t, 0, cur, dt);                 // calm
+        for (int i = 0; i < 8; i++, t += dt) flickFrame(f, t, -200, cur, dt);              // wind-up
+        for (int i = 0; i < 8; i++, t += dt) if (flickFrame(f, t, 200, cur, dt)) { clicks++; cx = f.aimX; cy = f.aimY; }
+        for (int i = 0; i < 30; i++, t += dt) if (flickFrame(f, t, 0, cur, dt)) clicks++;
+        check(String.format("flick: wind-up + strike = 1 click at the aim (%d at %.0f,%.0f)", clicks, cx, cy),
+                clicks == 1 && Math.abs(cx - 500) < 1 && Math.abs(cy - 500) < 1);
+        // slow aiming down (50 deg/s) never clicks
+        f = new FlickAim();
+        cur = new float[]{500, 300};
+        clicks = 0;
+        for (int i = 0; i < 60; i++, t += dt) if (flickFrame(f, t, 50, cur, dt)) clicks++;
+        check("flick: slow aiming down does not click", clicks == 0 && cur[1] > 300);
+        // two strikes in a row = two clicks
+        f = new FlickAim();
+        cur = new float[]{800, 600};
+        clicks = 0;
+        for (int k = 0; k < 2; k++) {
+            for (int i = 0; i < 20; i++, t += dt) flickFrame(f, t, 0, cur, dt);
+            for (int i = 0; i < 6; i++, t += dt) if (flickFrame(f, t, 180, cur, dt)) clicks++;
+        }
+        check("flick: two strikes = two clicks (" + clicks + ")", clicks == 2);
     }
 
     static void sliceTests() {
@@ -598,6 +705,7 @@ public class MotionTest {
         notesTests();
         pitchTrackerTests();
         sliceTests();
+        flickTests();
         melodyTests();
 
         System.out.println("Java tests: " + passed + " passed, " + failed + " failed");

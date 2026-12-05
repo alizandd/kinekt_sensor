@@ -13,10 +13,10 @@ package com.milo.motion;
  */
 public final class SteeringWheel {
     public double[] u0 = null, f0 = null;
-    public double fullLockDeg = 60;      // wheel angle for full steering
+    public double fullLockDeg = 45;      // wheel angle for full steering
     public double deadzoneDeg = 3;
     public boolean inverted = false;     // safety net: remote key flips the direction (saved)
-    public static final double MIN_SETUP_TURN_DEG = 15;
+    public static final double MIN_SETUP_TURN_DEG = 25;
 
     /** Angle between two "up" vectors, degrees. */
     public static double angleBetween(double[] a, double[] b) {
@@ -49,6 +49,23 @@ public final class SteeringWheel {
         double[] u0p = AirMouse.normalize(AirMouse.reject(u0, f0));
         double a = Math.toDegrees(Math.atan2(-AirMouse.dot(up, r0), AirMouse.dot(up, u0p)));
         return inverted ? -a : a;
+    }
+
+    /**
+     * Wheel tilt in degrees from the straight grip: + = top pushed AWAY from the player (toward the TV), - = pulled back.
+     * World up seen by the sensor after a push by p (about r0) and a turn: its f0 component is -sin(p),
+     * whatever the turn, so p = atan2(-up.f0, |up without f0|). Uses gravity only: no drift.
+     */
+    public double pushDeg(double[] up) {
+        if (!isSetUp()) return 0;
+        return rawPush(up) - rawPush(u0);       // relative to the straight grip (re-straighten resets it)
+    }
+
+    private double rawPush(double[] up) {
+        double[] n = AirMouse.normalize(up);
+        double along = AirMouse.dot(n, f0);
+        double across = Math.sqrt(Math.max(0, 1 - along * along));
+        return Math.toDegrees(Math.atan2(-along, across));
     }
 
     /** Steering in [-1, 1] with dead zone; full lock at fullLockDeg. */

@@ -401,4 +401,55 @@ public final class MelodyScene implements Scene {
                 newBest ? Gfx.GREEN : Gfx.MUTED, Paint.Align.CENTER, true);
         g.text(c, "OK = play again    ← → = another song", Gfx.W / 2, t + 425, 30, Gfx.MUTED, Paint.Align.CENTER, false);
     }
+
+    // ---- backdrop: a neon concert stage with moving light beams
+    private android.graphics.Bitmap concert;
+    private final Paint bgP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bgBmp = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final android.graphics.Path bgPath = new android.graphics.Path();
+    private static final android.graphics.RectF BG_FULL = new android.graphics.RectF(0, 0, Gfx.W, Gfx.H);
+
+    private void buildConcert() {
+        concert = android.graphics.Bitmap.createBitmap(960, 540, android.graphics.Bitmap.Config.ARGB_8888);
+        Canvas b = new Canvas(concert);
+        b.scale(0.5f, 0.5f);
+        bgP.setStyle(Paint.Style.FILL);
+        bgP.setColor(Color.BLACK);
+        bgP.setShader(new android.graphics.LinearGradient(0, 0, 0, Gfx.H, Color.rgb(16, 8, 40), Color.rgb(40, 10, 60), android.graphics.Shader.TileMode.CLAMP));
+        b.drawRect(0, 0, Gfx.W, Gfx.H, bgP);
+        bgP.setShader(null);
+        for (int i = 0; i < 12; i++) {                                    // speaker stacks + truss
+            bgP.setColor(Color.rgb(24, 20, 40));
+            b.drawRect(i < 6 ? 20 : Gfx.W - 160, 300 + (i % 6) * 120, i < 6 ? 160 : Gfx.W - 20, 410 + (i % 6) * 120, bgP);
+            bgP.setColor(Color.rgb(50, 44, 70));
+            b.drawCircle(i < 6 ? 90 : Gfx.W - 90, 355 + (i % 6) * 120, 40, bgP);
+        }
+        bgP.setColor(Color.rgb(70, 70, 90));
+        b.drawRect(0, 40, Gfx.W, 60, bgP);
+        bgP.setShader(new android.graphics.LinearGradient(0, 960, 0, Gfx.H, Color.rgb(60, 30, 90), Color.rgb(20, 10, 30), android.graphics.Shader.TileMode.CLAMP));
+        b.drawRect(0, 960, Gfx.W, Gfx.H, bgP);
+        bgP.setShader(null);
+    }
+
+    @Override public void drawBackground(Canvas c, double now, Gfx g) {
+        if (concert == null) buildConcert();
+        c.drawBitmap(concert, null, BG_FULL, bgBmp);
+        int[] cols = {Color.argb(46, 255, 80, 160), Color.argb(46, 80, 200, 255), Color.argb(46, 255, 220, 80), Color.argb(46, 120, 255, 160)};
+        for (int i = 0; i < 4; i++) {                                     // sweeping light beams
+            float sx = 300 + i * 440;
+            double a = Math.sin(now * (0.6 + i * 0.13) + i * 1.7) * 0.5;
+            float ex = sx + (float) Math.sin(a) * 900, ey = 50 + (float) Math.cos(a) * 1000;
+            bgPath.reset();
+            bgPath.moveTo(sx - 10, 50);
+            bgPath.lineTo(sx + 10, 50);
+            bgPath.lineTo(ex + 160, ey);
+            bgPath.lineTo(ex - 160, ey);
+            bgPath.close();
+            bgP.setStyle(Paint.Style.FILL);
+            bgP.setColor(cols[i]);
+            c.drawPath(bgPath, bgP);
+            bgP.setColor(Color.rgb(230, 230, 240));
+            c.drawCircle(sx, 56, 12, bgP);
+        }
+    }
 }

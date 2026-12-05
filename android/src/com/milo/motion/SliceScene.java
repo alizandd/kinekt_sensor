@@ -31,7 +31,7 @@ public final class SliceScene implements Scene {
             Color.rgb(215, 240, 150), Color.rgb(235, 195, 100)};
     private static final float[] RADIUS = {54, 70, 50, 44, 46};
 
-    private static final class Thing { float x, y, vx, vy, ang, spin, r; int kind; boolean bomb, start; }
+    private static final class Thing { float x, y, vx, vy, ang, spin, r; int kind; boolean bomb, start, rush; }
     private static final class Half { float x, y, vx, vy, ang, spin, r; int kind; double t0; }
     private static final class Stain { float x, y, r; int color; double t0; }
     private static final class Pop { String text; float x, y; int color; double t0; }
@@ -57,13 +57,14 @@ public final class SliceScene implements Scene {
 
     private int state = READY, score = 0, best, lives = 3;
     private double stateT = 0, lastUpdate = -10, nextWave = 0, lastSwoosh = -10, shakeUntil = 0, elapsed = 0;
+    private double rushUntil = -10, nextRush = 25;
     private float bx = Gfx.W / 2, by = Gfx.H / 2, keyVx = 0, keyVy = 0, speedNow = 0;
     private boolean newBest = false;
 
     public SliceScene(SharedPreferences prefs, AirMouse air) {
         this.prefs = prefs;
         this.air = air;
-        this.fx = new SoundFx();
+        this.fx = SoundFx.shared();
         best = prefs.getInt("sliceBest", 0);
     }
 
@@ -93,12 +94,17 @@ public final class SliceScene implements Scene {
         elapsed = 0;
         newBest = false;
         things.clear();
+        queue.clear();
+        rushUntil = -10;
+        nextRush = 25;
         nextWave = now + 0.6;
         fx.play(SoundFx.START);
     }
 
     private void gameOver(double now) {
         state = OVER;
+        queue.clear();
+        rushUntil = -10;
         stateT = now;
         if (score > best) {
             best = score;
@@ -115,23 +121,101 @@ public final class SliceScene implements Scene {
         if (lives <= 0) gameOver(now);
     }
 
-    private void spawnWave(double now) {
-        double level = Math.min(1, elapsed / 90.0);                   // harder over 90 s
-        int n = 1 + rng.nextInt(2 + (int) (level * 3));
+    /** One throw waiting in the queue: waves launch their fruit one after another, not all at once. */
+    private static final class Launch { double t; float x, vx, vy; boolean bomb, rush; }
+    private final List<Launch> queue = new ArrayList<>();
+    private static final double RUSH_LEN = 5.0;
+
+    private void queue(double t, float x, float vx, float vy, boolean bomb, boolean rush) {
+        Launch l = new Launch();
+        l.t = t; l.x = x; l.vx = vx; l.vy = vy; l.bomb = bomb; l.rush = rush;
+        queue.add(l);
+    }
+
+    private float upSpeed(double level) { return -(1350 + rng.nextFloat() * 380 + (float) level * 120); }
+
+    private float towardCenter(float x) { return (Gfx.W / 2 - x) / Gfx.W * 700 + (rng.nextFloat() - 0.5f) * 220; }
+
+    /** A volley of n fruit from random spots, a little apart in time; at most maxBombs bombs mixed in. */
+    private double volley(double t0, int n, double level, int maxBombs) {
+        double t = t0;
+        int bombs = 0;
         for (int i = 0; i < n; i++) {
-            Thing t = new Thing();
-            t.bomb = elapsed > 8 && rng.nextDouble() < 0.12 + 0.10 * level;
-            t.kind = rng.nextInt(SKIN.length);
-            t.r = t.bomb ? 44 : RADIUS[t.kind];
-            t.x = 260 + rng.nextFloat() * (Gfx.W - 520);
-            t.y = Gfx.H + t.r;
-            float toCenter = (Gfx.W / 2 - t.x) / Gfx.W;
-            t.vx = toCenter * 700 + (rng.nextFloat() - 0.5f) * 220;
-            t.vy = -(1350 + rng.nextFloat() * 380 + (float) level * 120);
-            t.spin = (rng.nextFloat() - 0.5f) * 6;
-            things.add(t);
+            boolean bomb = elapsed > 8 && bombs < maxBombs && i > 0 && rng.nextDouble() < 0.14 + 0.12 * level;
+            if (bomb) bombs++;
+            float x = 220 + rng.nextFloat() * (Gfx.W - 440);
+            queue(t, x, towardCenter(x), upSpeed(level), bomb, false);
+            t += 0.05 + rng.nextDouble() * 0.16;
         }
-        nextWave = now + 1.6 - 0.7 * level + rng.nextDouble() * 0.5;
+        return t - t0;
+    }
+
+    /**
+     * Picks the next wave. Waves get bigger and closer together over the first 90 s:
+     * volleys (2..8 fruit), a fan sweeping across the screen, a fountain from the middle, double
+     * volleys, and every ~30 s a FRUIT RUSH: 5 s of non-stop fruit from both corners, no bombs.
+     */
+    private void spawnWave(double now) {
+        double level = Math.min(1, elapsed / 90.0);
+        int cap = 2 + (int) (elapsed / 4);                            // gentle start, then lots of fruit
+        int maxBombs = level > 0.6 ? 2 : 1;
+        double len;
+        if (elapsed >= nextRush) {
+            nextRush = elapsed + 30;
+            rushUntil = now + RUSH_LEN;
+            pop("FRUIT RUSH!", Gfx.W / 2, Gfx.H / 2 - 60, Gfx.GREEN, now);
+            fx.play(SoundFx.COMBO);
+            int n = 20 + (int) (level * 10);
+            for (int i = 0; i < n; i++) {
+                boolean left = i % 2 == 0;
+                float x = left ? 120 + rng.nextFloat() * 260 : Gfx.W - 120 - rng.nextFloat() * 260;
+                float vx = (left ? 1 : -1) * (380 + rng.nextFloat() * 320);
+                queue(now + 0.4 + (RUSH_LEN - 0.8) * i / n, x, vx, -(1300 + rng.nextFloat() * 350), false, true);
+            }
+            nextWave = now + RUSH_LEN + 1.2;
+            return;
+        }
+        int pick = rng.nextInt(100);
+        if (pick < 45 || elapsed < 10) {                              // volley
+            len = volley(now, Math.min(cap, 2 + rng.nextInt(3 + (int) (level * 4))), level, maxBombs);
+        } else if (pick < 65) {                                       // fan: left to right (or back)
+            int n = Math.min(cap, 4 + rng.nextInt(2 + (int) (level * 3)));
+            boolean ltr = rng.nextBoolean();
+            int bombAt = elapsed > 8 && rng.nextDouble() < 0.4 ? 1 + rng.nextInt(n - 1) : -1;
+            for (int i = 0; i < n; i++) {
+                float x = 260 + (Gfx.W - 520) * (ltr ? i : n - 1 - i) / (float) (n - 1);
+                queue(now + i * 0.13, x, towardCenter(x) * 0.5f, upSpeed(level), i == bombAt, false);
+            }
+            len = n * 0.13;
+        } else if (pick < 82) {                                       // fountain from the middle
+            int n = Math.min(cap, 3 + rng.nextInt(2 + (int) (level * 3)));
+            for (int i = 0; i < n; i++) {
+                float x = Gfx.W / 2 + (rng.nextFloat() - 0.5f) * 160;
+                float vx = (i - (n - 1) / 2f) / Math.max(1, n - 1) * 900 + (rng.nextFloat() - 0.5f) * 80;
+                queue(now + rng.nextDouble() * 0.15, x, vx, upSpeed(level) - 80, false, false);
+            }
+            if (elapsed > 8 && rng.nextDouble() < 0.5)               // a bomb in the middle of it
+                queue(now + 0.08, Gfx.W / 2, (rng.nextFloat() - 0.5f) * 200, upSpeed(level), true, false);
+            len = 0.3;
+        } else {                                                      // double volley
+            len = volley(now, Math.min(cap, 2 + rng.nextInt(3)), level, 1) + 0.6;
+            len += volley(now + len, Math.min(cap, 2 + rng.nextInt(3 + (int) (level * 2))), level, maxBombs);
+        }
+        nextWave = now + len + 1.5 - 0.6 * level + rng.nextDouble() * 0.5;
+    }
+
+    private void launch(Launch l) {
+        Thing t = new Thing();
+        t.bomb = l.bomb;
+        t.rush = l.rush;
+        t.kind = rng.nextInt(SKIN.length);
+        t.r = t.bomb ? 44 : RADIUS[t.kind];
+        t.x = l.x;
+        t.y = Gfx.H + t.r;
+        t.vx = l.vx;
+        t.vy = l.vy;
+        t.spin = (rng.nextFloat() - 0.5f) * 6;
+        things.add(t);
     }
 
     // ---------------- input ----------------
@@ -211,7 +295,7 @@ public final class SliceScene implements Scene {
             }
             if (t.vy > 0 && t.y > Gfx.H + t.r + 10) {
                 it.remove();
-                if (!t.bomb) loseLife(now, t.x, Gfx.H - 80);
+                if (!t.bomb && !t.rush) loseLife(now, t.x, Gfx.H - 80);   // a missed rush fruit is free
             }
         }
         int ended = combo.endedSwing(now);
@@ -222,6 +306,12 @@ public final class SliceScene implements Scene {
             fx.play(SoundFx.COMBO);
         }
         if (state == PLAY && now >= nextWave) spawnWave(now);
+        if (state == PLAY) {
+            for (Iterator<Launch> it = queue.iterator(); it.hasNext(); ) {
+                Launch l = it.next();
+                if (now >= l.t) { launch(l); it.remove(); }
+            }
+        }
         if (state == OVER && now - stateT > 1.2 && things.isEmpty()) spawnStartMelon();
 
         // halves, particles, stains, popups
@@ -347,6 +437,12 @@ public final class SliceScene implements Scene {
         g.text(c, "MILO SLICE", 40, 160, 46, Gfx.WHITE, Paint.Align.LEFT, true);
         g.text(c, String.valueOf(score), Gfx.W - 40, 160, 60, Gfx.YELLOW, Paint.Align.RIGHT, true);
         g.text(c, "best " + best, Gfx.W - 40, 205, 28, Gfx.MUTED, Paint.Align.RIGHT, false);
+        if (state == PLAY && now < rushUntil) {                       // rush banner with a countdown bar
+            float left = (float) ((rushUntil - now) / RUSH_LEN);
+            g.text(c, "FRUIT RUSH!", Gfx.W / 2, 175, 54, ((int) (now * 6)) % 2 == 0 ? Gfx.GREEN : Gfx.YELLOW, Paint.Align.CENTER, true);
+            g.panel(c, Gfx.W / 2 - 200, 195, Gfx.W / 2 + 200, 209, Color.argb(120, 0, 0, 0), 7);
+            g.panel(c, Gfx.W / 2 - 200, 195, Gfx.W / 2 - 200 + 400 * left, 209, Gfx.GREEN, 7);
+        }
         for (int i = 0; i < 3; i++) {                                 // lives: little oranges
             float lx = 70 + i * 62, ly = 220;
             if (i < lives) drawFruit(c, lx, ly, 22, 0, 0);
@@ -468,5 +564,66 @@ public final class SliceScene implements Scene {
 
     private static int withAlpha(int color, int a) {
         return (Math.max(0, Math.min(255, a)) << 24) | (color & 0x00FFFFFF);
+    }
+
+    // ---- backdrop: a wooden dojo at night (moon, paper lanterns, bamboo), drawn once
+    private android.graphics.Bitmap dojo;
+    private final Paint bgP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bgBmp = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private static final android.graphics.RectF BG_FULL = new android.graphics.RectF(0, 0, Gfx.W, Gfx.H);
+
+    private void buildDojo() {
+        dojo = android.graphics.Bitmap.createBitmap(960, 540, android.graphics.Bitmap.Config.ARGB_8888);
+        Canvas b = new Canvas(dojo);
+        b.scale(0.5f, 0.5f);
+        Paint q = bgP;
+        q.setStyle(Paint.Style.FILL);
+        q.setColor(Color.BLACK);
+        q.setShader(new android.graphics.LinearGradient(0, 0, 0, Gfx.H, Color.rgb(20, 24, 54), Color.rgb(46, 30, 60), android.graphics.Shader.TileMode.CLAMP));
+        b.drawRect(0, 0, Gfx.W, Gfx.H, q);
+        q.setShader(new android.graphics.RadialGradient(1500, 260, 300, Color.argb(120, 255, 240, 210), Color.argb(0, 255, 240, 210), android.graphics.Shader.TileMode.CLAMP));
+        b.drawCircle(1500, 260, 300, q);
+        q.setShader(null);
+        q.setColor(Color.rgb(250, 240, 215));
+        b.drawCircle(1500, 260, 110, q);
+        q.setColor(Color.argb(40, 120, 100, 80));
+        b.drawCircle(1470, 230, 22, q);
+        b.drawCircle(1540, 300, 16, q);
+        java.util.Random r = new java.util.Random(8);
+        for (int k = 0; k < 9; k++) {                                     // bamboo stalks
+            float x = (k < 5 ? 40 + k * 70 : Gfx.W - 60 - (k - 5) * 80) + r.nextFloat() * 20;
+            q.setColor(Color.rgb(40 + r.nextInt(20), 90 + r.nextInt(30), 60));
+            b.drawRect(x, 0, x + 22, 820, q);
+            q.setColor(Color.rgb(30, 70, 46));
+            for (float y = 60 + r.nextFloat() * 60; y < 820; y += 140) b.drawRect(x - 2, y, x + 24, y + 6, q);
+        }
+        q.setShader(new android.graphics.LinearGradient(0, 820, 0, Gfx.H, Color.rgb(120, 80, 50), Color.rgb(70, 44, 28), android.graphics.Shader.TileMode.CLAMP));
+        b.drawRect(0, 820, Gfx.W, Gfx.H, q);                              // wooden floor
+        q.setShader(null);
+        q.setColor(Color.argb(60, 0, 0, 0));
+        for (int x = 0; x < Gfx.W; x += 160) b.drawRect(x, 820, x + 3, Gfx.H, q);
+        q.setColor(Color.rgb(60, 36, 24));
+        b.drawRect(0, 810, Gfx.W, 826, q);
+    }
+
+    @Override public void drawBackground(Canvas c, double now, Gfx g) {
+        if (dojo == null) buildDojo();
+        c.drawBitmap(dojo, null, BG_FULL, bgBmp);
+        for (int i = 0; i < 4; i++) {                                     // paper lanterns, swaying + glowing
+            float x = 360 + i * 400, y = 230 + (i % 2) * 40;
+            float sw = (float) Math.sin(now * 1.3 + i) * 6;
+            bgP.setStyle(Paint.Style.FILL);
+            bgP.setColor(Color.argb(50, 255, 160, 80));
+            c.drawCircle(x + sw, y, 90, bgP);
+            bgP.setColor(Color.rgb(60, 40, 30));
+            c.drawRect(x - 1, 0, x + 1, y - 50, bgP);
+            bgP.setColor(Color.rgb(230, 80, 60));
+            c.drawOval(x - 40 + sw, y - 50, x + 40 + sw, y + 50, bgP);
+            bgP.setColor(Color.argb(160, 255, 210, 120));
+            c.drawOval(x - 24 + sw, y - 40, x + 24 + sw, y + 40, bgP);
+            bgP.setColor(Color.rgb(40, 30, 30));
+            c.drawRect(x - 22 + sw, y - 54, x + 22 + sw, y - 44, bgP);
+            c.drawRect(x - 22 + sw, y + 44, x + 22 + sw, y + 54, bgP);
+        }
     }
 }

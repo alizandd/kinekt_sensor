@@ -11,6 +11,9 @@ public interface Scene {
 
     void draw(Canvas c, double now, Gfx g);
 
+    /** Full-screen backdrop, drawn BEFORE the top bar ("MILO", connection) so it stays readable. */
+    default void drawBackground(Canvas c, double now, Gfx g) { }
+
     /** Microphone reading (Milo X, every 40 ms): RMS and peak-to-peak of the sound in mV, the window's
      *  best pitch in Hz (0 = none) and its aperiodicity (0 clear .. 1 noise; see PitchTracker), t = receive time. */
     default void onMic(double rmsMv, double ppMv, double hz, double aper, double t) { }
