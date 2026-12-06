@@ -3,9 +3,7 @@ package com.milo.motion;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
-import android.content.ActivityNotFoundException;
 import android.content.Intent;
-import android.content.ComponentName;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -115,11 +113,11 @@ public final class MainActivity extends Activity implements GameView.Host {
     /** "Retro Games" tile: the PS1 Stream app's game list (PS1 discs and Sega cartridges). */
     @Override public String openRetroGames() {
         try {
-            startActivity(new Intent().setComponent(new ComponentName(DriverBridge.PS1_PACKAGE, DriverBridge.PS1_PACKAGE + ".MainActivity"))
+            startActivity(new Intent(this, dev.ps1stream.tv.MainActivity.class)
                     .putExtra("fromMilo", true));   // leaving a game there comes back to this menu
             return null;
-        } catch (ActivityNotFoundException e) {
-            return "PS1 Stream is not installed on this TV";
+        } catch (RuntimeException e) {
+            return "Could not open the games list: " + e.getMessage();
         }
     }
 

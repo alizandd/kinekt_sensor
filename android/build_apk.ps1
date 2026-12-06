@@ -49,6 +49,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 Copy-Item "$out\base.apk" "$out\unaligned.apk"
 $zip = [System.IO.Compression.ZipFile]::Open("$out\unaligned.apk", "Update")
 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$out\dex\classes.dex", "classes.dex") | Out-Null
+# Retro games (PS1/SEGA emulator) native libraries, imported by tools\import_retro.ps1
+if (Test-Path "$root\jniLibs") {
+    foreach ($so in Get-ChildItem "$root\jniLibs" -Recurse -Filter *.so) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $so.FullName, "lib/$($so.Directory.Name)/$($so.Name)") | Out-Null
+    }
+}
 $zip.Dispose()
 Run "$bt\zipalign.exe" @("-f", "-p", "4", "$out\unaligned.apk", "$out\aligned.apk")
 

@@ -1,7 +1,5 @@
 package com.milo.motion;
 
-import android.content.ActivityNotFoundException;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
@@ -9,14 +7,13 @@ import android.util.Log;
 import java.util.Locale;
 
 /**
- * Milo Driver: the PS1 "Driver" game runs in the PS1 Stream app (dev.ps1stream.tv). Milo keeps the
+ * Milo Driver: the PS1 "Driver" game runs in the built-in retro games (dev.ps1stream.tv, :emu process). Milo keeps the
  * sensor link and, while that game is in front, a thread here feeds every sensor sample to the
  * Driver wheel scene and sends the result to the game through BridgeService (Binder Messenger;
  * the game side is MiloWheel.java in the PS1 project). That foreground service also keeps this
  * process running while Milo is in the background.
  */
 final class DriverBridge {
-    static final String PS1_PACKAGE = "dev.ps1stream.tv";
     private static final String TAG = "MiloBle";
 
     private final Context ctx;
@@ -37,13 +34,11 @@ final class DriverBridge {
 
     /** Opens the Driver game (disc id from prefs "driverId"). Returns an error message, or null. */
     static String launchGame(Context ctx, String discId) {
-        Intent i = new Intent().setComponent(new ComponentName(PS1_PACKAGE, PS1_PACKAGE + ".MainActivity"))
+        Intent i = new Intent(ctx, dev.ps1stream.tv.MainActivity.class)
                 .putExtra("id", discId).putExtra("autostart", true).putExtra("finishAfterLaunch", true);
         try {
             ctx.startActivity(i);
             return null;
-        } catch (ActivityNotFoundException e) {
-            return "PS1 Stream (dev.ps1stream.tv) is not installed on this TV";
         } catch (RuntimeException e) {
             return "Could not open Driver: " + e.getMessage();
         }

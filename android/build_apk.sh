@@ -53,6 +53,11 @@ while IFS= read -r f; do classes+=("$f"); done < <(find "$out/classes" -name '*.
 echo "== 6. Package"
 cp "$out/base.apk" "$out/unaligned.apk"
 (cd "$out/dex" && zip -q -j "$out/unaligned.apk" classes.dex)
+# Retro games (PS1/SEGA emulator) native libraries, imported by tools/import_retro.ps1
+if [ -d "$root/jniLibs" ]; then
+    rm -rf "$out/lib" && mkdir -p "$out/lib" && cp -r "$root/jniLibs/." "$out/lib/"
+    (cd "$out" && zip -q -r "$out/unaligned.apk" lib)
+fi
 "$bt/zipalign" -f -p 4 "$out/unaligned.apk" "$out/aligned.apk"
 
 echo "== 7. Sign"

@@ -22,26 +22,26 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
 
-    <!-- Milo Driver: keep the sensor link alive while the PS1 Driver game (another app) is in front;
-         the game binds to BridgeService (exported) to receive the wheel -->
+    <!-- Milo Driver: keep the sensor link alive while the PS1 Driver game (its own :emu process) is
+         in front; the game binds to BridgeService to receive the wheel -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <queries>
-        <package android:name="dev.ps1stream.tv" />
-    </queries>
 
     <!-- Bluetooth is optional now: TVs without Bluetooth use Wi-Fi -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
 
     <application
         android:label="@string/app_name"
         android:icon="@drawable/icon"
         android:banner="@drawable/banner"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -53,9 +53,24 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Retro Games: PS1 and SEGA list (dev.ps1stream.tv, from the PS1 Stream project) -->
+        <activity
+            android:name="dev.ps1stream.tv.MainActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Holo.NoActionBar.Fullscreen"
+            android:screenOrientation="landscape"
+            android:windowSoftInputMode="stateHidden" />
+        <!-- Own process: the emulator core keeps global state, so every game starts clean. -->
+        <activity
+            android:name="dev.ps1stream.tv.EmuActivity"
+            android:exported="false"
+            android:process=":emu"
+            android:theme="@android:style/Theme.Holo.NoActionBar.Fullscreen"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode" />
         <service
             android:name=".BridgeService"
-            android:exported="true"
+            android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <!-- Milo X as a mouse for the whole TV (Settings > Accessibility > Milo X Air Mouse) -->
         <service

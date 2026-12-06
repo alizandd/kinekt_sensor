@@ -335,7 +335,7 @@ public final class GameView extends View implements Choreographer.FrameCallback 
             else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) homeSel = (homeSel + 1) % n;
             else if (code == KeyEvent.KEYCODE_DPAD_UP) homeSel = Math.min(n - 1, (homeSel - HOME_COLS + cells) % cells);
             else if (code == KeyEvent.KEYCODE_DPAD_DOWN) homeSel = Math.min(n - 1, (homeSel + HOME_COLS) % cells);
-            else if (ok && e.getRepeatCount() == 0 && homeSel == RETRO) {   // not a scene: another app's list
+            else if (ok && e.getRepeatCount() == 0 && homeSel == RETRO) {   // not a scene: the built-in retro games list
                 homeMsg = host.openRetroGames();
                 homeMsgAt = BleClient.now();
             }
